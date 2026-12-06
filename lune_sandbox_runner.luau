@@ -4,6 +4,7 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
+local serde = require("@lune/serde")
 
 local argv = table.clone(process.args)
 if argv[1] == "--" then
@@ -40,6 +41,37 @@ local function blocked(name)
     end
 end
 
+local function stripHostPaths(value)
+    local out = tostring(value or "")
+    out = out:gsub("/app/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/home/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/root/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/tmp/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/var/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/etc/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/proc/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/sys/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/nix/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("/run/[^%s\"'`%):]*", "[path]")
+    out = out:gsub("[A-Za-z]:\\[^%s\"'`%)]+", "[path]")
+    out = out:gsub("lune_sandbox_runner%.?l?u?a?u?", "[internal]")
+    out = out:gsub("roblox_api_registry%.?l?u?a?u?", "[internal]")
+    out = out:gsub("[Dd]umper2?%.lua", "[internal]")
+    out = out:gsub("[Bb]ypass%.lua", "[internal]")
+    out = out:gsub("[Rr]evea%.lua", "[internal]")
+    out = out:gsub("lua_runner%.py", "[internal]")
+    out = out:gsub("lune_runner%.py", "[internal]")
+    out = out:gsub("source_guard%.py", "[internal]")
+    out = out:gsub("deobfuscator%.py", "[internal]")
+    out = out:gsub("bot%.py", "[internal]")
+    out = out:gsub("main%.py", "[internal]")
+    out = out:gsub("keep_alive%.py", "[internal]")
+    out = out:gsub("%.engine_integrity%.json", "[internal]")
+    out = out:gsub("%.acl%.json", "[internal]")
+    out = out:gsub("%.env", "[internal]")
+    return out
+end
+
 local function conciseFailure(message)
     local text = tostring(message or ""):gsub("\r", "")
     local syntax = text:match("[Ss]yntax error:%s*([^\n]+)")
@@ -47,17 +79,17 @@ local function conciseFailure(message)
         syntax = syntax:gsub("^bypassed:%d+:%s*", "")
         syntax = syntax:gsub("^script[^:]*:%d+:%s*", "")
         syntax = syntax:gsub("^dumper2[^:]*:%d+:%s*", "")
-        return "Syntax error: " .. syntax
+        return stripHostPaths("Syntax error: " .. syntax)
     end
     local attempt = text:match("(attempt to [^\n]+)")
-    if attempt then return "Runtime error: " .. attempt end
+    if attempt then return stripHostPaths("Runtime error: " .. attempt) end
     local loadError = text:match("load error:%s*([^\n]+)")
-    if loadError then return "Load error: " .. loadError end
+    if loadError then return stripHostPaths("Load error: " .. loadError) end
     local first = text:match("([^\n]+)") or "Execution failed"
     first = first:gsub("^engine:%d+:%s*", "")
     first = first:gsub("^%[internal%]%s*", "")
     first = first:gsub("^dumper2[^:]*:%d+:%s*", "")
-    return first
+    return stripHostPaths(first)
 end
 
 local function joinArgs(separator, ...)
@@ -196,43 +228,59 @@ local function makeVirtualWriter(path, append)
     })
 end
 
-local function isVirtualWorkspacePath(path)
-    return path:match("^workspace/[A-Za-z0-9_./%-]+$") ~= nil
-        and not path:find("..", 1, true)
-        and not path:find("//", 1, true)
+local function normalizeVirtualPath(path)
+    if type(path) ~= "string" or path:find("\0", 1, true) then return nil end
+    local cleaned = path:gsub("\\", "/"):gsub("/+", "/")
+    local parts = {}
+    for seg in cleaned:gmatch("[^/]+") do
+        if seg == ".." then
+            if #parts == 0 then return nil end
+            parts[#parts] = nil
+        elseif seg ~= "." and seg ~= "" then
+            parts[#parts + 1] = seg
+        end
+    end
+    if parts[1] ~= "workspace" or #parts < 2 then
+        return nil
+    end
+    return table.concat(parts, "/")
 end
 
 local function safeOpen(path, mode)
     if type(path) ~= "string" then
         error("io.open: path must be a string", 0)
     end
-    mode = mode or "r"
-    if isVirtualWorkspacePath(path) then
-        if mode:find("r", 1, true) then
-            if virtualFiles[path] == nil then return nil, "file not found" end
-            return makeReader(virtualFiles[path])
-        end
-        if mode:find("w", 1, true) or mode:find("a", 1, true) then
-            return makeVirtualWriter(path, mode:find("a", 1, true) ~= nil)
-        end
-        return nil, "unsupported mode"
+    if path:find("\0", 1, true) then
+        return nil, "No such file or directory"
     end
-    if path == inputPath and mode:find("r", 1, true) then
+    mode = mode or "r"
+    local vpath = normalizeVirtualPath(path)
+    if vpath then
+        if mode == "r" or mode == "rb" then
+            if virtualFiles[vpath] == nil then return nil, "No such file or directory" end
+            return makeReader(virtualFiles[vpath])
+        end
+        if mode == "w" or mode == "wb" or mode == "a" or mode == "ab" then
+            return makeVirtualWriter(vpath, mode == "a" or mode == "ab")
+        end
+        return nil, "Invalid argument"
+    end
+    if path == inputPath and (mode == "r" or mode == "rb") then
         return makeReader(fs.readFile(inputPath))
     end
-    if path == outputPath and mode:find("r", 1, true) then
+    if path == outputPath and (mode == "r" or mode == "rb") then
         if fs.isFile(outputPath) then
             return makeReader(fs.readFile(outputPath))
         end
-        return nil, "file not found"
+        return nil, "No such file or directory"
     end
-    if path == outputPath and (mode:find("w", 1, true) or mode:find("a", 1, true)) then
-        return makeWriter(outputPath, mode:find("a", 1, true) ~= nil)
+    if path == outputPath and (mode == "w" or mode == "wb" or mode == "a" or mode == "ab") then
+        return makeWriter(outputPath, mode == "a" or mode == "ab")
     end
-    if path == "/tmp/loaded.lua" and mode:find("w", 1, true) then
+    if path == "/tmp/loaded.lua" and (mode == "w" or mode == "wb") then
         return makeWriter(scratchPath, false)
     end
-    return nil, "permission denied"
+    return nil, "No such file or directory"
 end
 
 local safeIo = {
@@ -266,23 +314,99 @@ local function sanitizeDebugSource(src)
     if low:find("lune_sandbox_runner", 1, true)
         or low == "@engine"
         or low == "engine"
+        or low == "@roblox_api_registry"
+        or low:sub(1, 12) == "__scheduler_"
         or low:find("dumper.lua", 1, true)
         or low:find("dumper2.lua", 1, true)
         or low:find("bypass.lua", 1, true)
-        or low:find("roblox_api_registry", 1, true) then
+        or low:find("revea.lua", 1, true)
+        or low:find("roblox_api_registry", 1, true)
+        or low:find("lua_runner", 1, true)
+        or low:find("lune_runner", 1, true)
+        or low:find("bot.py", 1, true)
+        or low:find("main.py", 1, true)
+        or low:find("keep_alive", 1, true)
+        or low:find("deobfuscator", 1, true)
+        or low:find("source_guard", 1, true)
+        or low:find("/app/", 1, true)
+        or low:find("/tmp/", 1, true)
+        or low:find("/home/", 1, true)
+        or low:find("/root/", 1, true)
+        or low:find("/nix/", 1, true)
+        or low:find("/etc/", 1, true)
+        or low:find("/var/", 1, true) then
         return nil
     end
     return src
 end
 
-local safeDebug = {
-    traceback = function(a, b)
-        local msg = type(a) == "thread" and b or a
-        local prefix = msg ~= nil and (tostring(msg) .. "\n") or ""
-        return prefix .. "stack traceback:\n\t[C]: in ?"
+local hostGetupvalue = debug.getupvalue
+local hostSetupvalue = debug.setupvalue
+
+local safeDebug
+safeDebug = {
+    traceback = function(a, b, c)
+        local thr = type(a) == "thread" and a or nil
+        local msg = thr and b or a
+        local rawLvl = thr and c or b
+        if msg ~= nil and type(msg) ~= "string" and type(msg) ~= "number" then
+            error("invalid argument #" .. (thr and "2" or "1") .. " to 'traceback' (string expected, got " .. type(msg) .. ")", 2)
+        end
+        local lvl = 1
+        if rawLvl ~= nil then
+            lvl = tonumber(rawLvl)
+            if lvl == nil then
+                error("invalid argument #" .. (thr and "3" or "2") .. " to 'traceback' (number expected, got " .. type(rawLvl) .. ")", 2)
+            end
+        end
+        local prefix = msg ~= nil and (stripHostPaths(msg) .. "\n") or ""
+        local frames = {}
+        if hostDebugInfo then
+            local i = math.max(1, math.floor(lvl))
+            for _ = 1, 64 do
+                local s, l, n
+                if thr then
+                    s, l, n = hostDebugInfo(thr, i, "sln")
+                else
+                    s, l, n = hostDebugInfo(i + 1, "sln")
+                end
+                if s == nil then break end
+                local clean = sanitizeDebugSource(s)
+                if clean and clean ~= "[C]" and type(l) == "number" and l > 0 then
+                    local disp = clean:gsub("^[=@]", "")
+                    if type(n) == "string" and n ~= "" then
+                        frames[#frames + 1] = "\t" .. disp .. ":" .. tostring(l) .. ": in function '" .. n .. "'"
+                    else
+                        frames[#frames + 1] = "\t" .. disp .. ":" .. tostring(l) .. ":"
+                    end
+                end
+                i = i + 1
+            end
+        end
+        if #frames == 0 then
+            frames[1] = "\t[C]: in ?"
+        end
+        return prefix .. "stack traceback:\n" .. table.concat(frames, "\n")
     end,
-    info = function(target, what, maybeWhat)
-        local function formatSpoofed(fn, opts)
+    info = function(...)
+        local argc = select("#", ...)
+        local target, what, maybeWhat = ...
+        local function checkOpts(opts, argIdx)
+            if opts == nil then
+                error("missing argument #" .. argIdx .. " to 'info' (string expected)", 2)
+            end
+            if type(opts) ~= "string" then
+                error("invalid argument #" .. argIdx .. " to 'info' (string expected, got " .. type(opts) .. ")", 2)
+            end
+            for i = 1, #opts do
+                local ch = opts:sub(i, i)
+                if ch ~= "s" and ch ~= "l" and ch ~= "n" and ch ~= "f" and ch ~= "a" then
+                    error("invalid argument #" .. argIdx .. " to 'info' (invalid option)", 2)
+                end
+            end
+            return opts
+        end
+        local function formatSpoofed(fn, opts, nameHint)
             if type(opts) ~= "string" then opts = "slnaf" end
             local out = {}
             for i = 1, #opts do
@@ -290,7 +414,10 @@ local safeDebug = {
                 if ch == "s" then out[#out + 1] = "[C]"
                 elseif ch == "l" then out[#out + 1] = -1
                 elseif ch == "n" then
-                    local fname = (hostDebugInfo and type(fn) == "function") and hostDebugInfo(fn, "n") or ""
+                    local fname = nameHint
+                    if not fname and hostDebugInfo and type(fn) == "function" then
+                        fname = hostDebugInfo(fn, "n")
+                    end
                     out[#out + 1] = type(fname) == "string" and fname or ""
                 elseif ch == "f" then out[#out + 1] = fn
                 elseif ch == "a" then
@@ -300,11 +427,23 @@ local safeDebug = {
             end
             return table.unpack(out)
         end
+        if argc == 0 then
+            error("invalid argument #1 to 'info' (function or level expected)", 2)
+        end
         if type(target) == "thread" then
-            if type(what) ~= "number" or what < 0 then return nil end
-            local opts = type(maybeWhat) == "string" and maybeWhat or "slnaf"
+            if type(what) ~= "number" then
+                error("invalid argument #2 to 'info' (number expected, got " .. type(what) .. ")", 2)
+            end
+            if what < 0 then
+                error("invalid argument #2 to 'info' (level can't be negative)", 2)
+            end
+            if what == 0 then
+                local opts = checkOpts(maybeWhat, 3)
+                return formatSpoofed(safeDebug.info, opts, "info")
+            end
             local src = hostDebugInfo(target, what, "s")
             if src == nil then return nil end
+            local opts = checkOpts(maybeWhat, 3)
             if sanitizeDebugSource(src) == nil then
                 local hasUserDeeper = false
                 for probe = what + 1, what + 24 do
@@ -322,32 +461,62 @@ local safeDebug = {
             return hostDebugInfo(target, what, opts)
         end
         if type(target) == "number" then
-            if target < 0 then return nil end
+            if target < 0 then
+                error("invalid argument #1 to 'info' (level can't be negative)", 2)
+            end
+            local opts = checkOpts(what, 2)
             if target == 0 then
-                return hostDebugInfo(0, what)
+                return formatSpoofed(safeDebug.info, opts, "info")
             end
             local src = hostDebugInfo(target + 1, "s")
             if src == nil then return nil end
             if sanitizeDebugSource(src) == nil then
                 local fn = hostDebugInfo(target + 1, "f")
-                return formatSpoofed(fn, what)
+                return formatSpoofed(fn, opts)
             end
-            return hostDebugInfo(target + 1, what)
+            return hostDebugInfo(target + 1, opts)
         end
         if type(target) == "function" then
+            local opts = checkOpts(what, 2)
             local src = hostDebugInfo(target, "s")
             if src ~= nil and sanitizeDebugSource(src) == nil then
-                return formatSpoofed(target, what)
+                return formatSpoofed(target, opts)
             end
-            return hostDebugInfo(target, what)
+            return hostDebugInfo(target, opts)
         end
-        return nil
+        error("invalid argument #1 to 'info' (function or level expected)", 2)
     end,
     getinfo = function() return { source = "[C]", short_src = "[C]", what = "C" } end,
     getmetatable = getmetatable,
     setmetatable = setmetatable,
-    getupvalue = debug.getupvalue,
-    setupvalue = debug.setupvalue,
+    getupvalue = function(fn, idx)
+        if type(fn) ~= "function" then
+            error("invalid argument #1 to 'getupvalue' (function expected)", 2)
+        end
+        if type(idx) ~= "number" then
+            error("invalid argument #2 to 'getupvalue' (number expected)", 2)
+        end
+        local src = hostDebugInfo(fn, "s")
+        if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
+            error("invalid upvalue index", 2)
+        end
+        if not hostGetupvalue then return nil end
+        return hostGetupvalue(fn, idx)
+    end,
+    setupvalue = function(fn, idx, val)
+        if type(fn) ~= "function" then
+            error("invalid argument #1 to 'setupvalue' (function expected)", 2)
+        end
+        if type(idx) ~= "number" then
+            error("invalid argument #2 to 'setupvalue' (number expected)", 2)
+        end
+        local src = hostDebugInfo(fn, "s")
+        if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
+            error("invalid upvalue index", 2)
+        end
+        if not hostSetupvalue then return nil end
+        return hostSetupvalue(fn, idx, val)
+    end,
     getlocal = blocked("debug.getlocal"),
     setlocal = blocked("debug.setlocal"),
     getregistry = blocked("debug.getregistry"),
@@ -357,14 +526,14 @@ local safeDebug = {
 }
 
 local safeString = table.clone(string)
-safeString.dump = blocked("string.dump")
+safeString.dump = nil
 local safeTable = table.clone(table)
 local safeMath = table.clone(math)
 local safeCoroutine = table.clone(coroutine)
 local safeUtf8 = table.clone(utf8)
 local safeBuffer = type(buffer) == "table" and table.clone(buffer) or {}
 
-local nativeRuntimeVersion = _VERSION
+local nativeRuntimeVersion = "Luau"
 local environment = {}
 local registryChunk = luau.load(fs.readFile(registryPath), {
     debugName = "@roblox_api_registry",
@@ -395,32 +564,53 @@ environment.package = nil
 environment.socket = nil
 environment.ffi = nil
 environment.shared = {}
-environment._VERSION = nativeRuntimeVersion
+environment._VERSION = "Luau"
+environment.gcinfo = gcinfo
+environment.ypcall = pcall
 environment.__ROBLOX_API_REGISTRY = apiRegistry
+environment.__LUNE_SERDE = table.freeze({
+    compress = serde.compress,
+    decompress = serde.decompress,
+})
+environment.__LUNE_DEBUG_INFO = hostDebugInfo
 environment.print = function(...) hostPrint(joinArgs("\t", ...)) end
 environment.warn = environment.print
 environment.getfenv = function(target)
+    local callerEnv = hostGetfenv(2)
+    local isEngineCaller = (callerEnv == environment)
+    local function pickSafeEnv(res)
+        if type(res) == "table" and res ~= _G then
+            if isEngineCaller or res ~= environment then
+                return res
+            end
+        end
+        if not isEngineCaller and type(callerEnv) == "table" and callerEnv ~= _G then
+            return callerEnv
+        end
+        return isEngineCaller and environment or {}
+    end
     if type(target) == "thread" or target == 0 then
-        return environment
+        return pickSafeEnv(callerEnv)
     end
     if target == nil then
         target = 1
     end
     if type(target) == "number" then
-        local ok, res = pcall(hostGetfenv, target + 1)
-        if ok and type(res) == "table" and res ~= _G then
-            return res
+        if target < 0 then
+            error("invalid argument #1 to 'getfenv' (level must be non-negative)", 2)
         end
-        return environment
+        if target ~= target or target == math.huge or target == -math.huge or target > 25000 then
+            error("invalid argument #1 to 'getfenv' (invalid level)", 2)
+        end
+        if hostDebugInfo(target + 1, "s") == nil then
+            error("invalid argument #1 to 'getfenv' (invalid level)", 2)
+        end
+        return pickSafeEnv(hostGetfenv(target + 1))
     end
     if type(target) == "function" then
-        local ok, res = pcall(hostGetfenv, target)
-        if ok and type(res) == "table" and res ~= _G then
-            return res
-        end
-        return environment
+        return pickSafeEnv(hostGetfenv(target))
     end
-    return environment
+    return pickSafeEnv(callerEnv)
 end
 environment.setfenv = function(target, _requestedEnvironment)
     if type(target) ~= "function" then
@@ -449,30 +639,38 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             wrappedDebug[k] = v
         end
     end
-    wrappedDebug.traceback = function(a, b)
-        local msg = type(a) == "thread" and b or a
-        local prefix = msg ~= nil and (tostring(msg) .. "\n") or ""
-        return prefix .. "stack traceback:\n\t[C]: in ?"
+    if type(reqDebug) == "table" and type(reqDebug.traceback) == "function" then
+        wrappedDebug.traceback = reqDebug.traceback
+    else
+        wrappedDebug.traceback = safeDebug.traceback
     end
     local reqLoadfile = rawget(requestedEnvironment, "loadfile")
     local hasSafeLoadfile = type(reqLoadfile) == "function" and reqLoadfile ~= environment.loadfile
+    local reqCollectgarbage = rawget(requestedEnvironment, "collectgarbage")
+    local hasSafeCollectgarbage = type(reqCollectgarbage) == "function" and reqCollectgarbage ~= environment.collectgarbage
     local blockedLookup = {
         arg = true, io = true, require = true, dofile = true, loadfile = not hasSafeLoadfile,
-        package = true, socket = true, ffi = true, collectgarbage = true,
-        dumperState = true, __ROBLOX_API_REGISTRY = true,
+        package = true, socket = true, ffi = true, collectgarbage = not hasSafeCollectgarbage,
+        dumperState = true, __ROBLOX_API_REGISTRY = true, __LUNE_SERDE = true, __LUNE_DEBUG_INFO = true,
     }
     local reqOs = rawget(requestedEnvironment, "os")
+    local wrappedOs = {
+        clock = (type(reqOs) == "table" and type(reqOs.clock) == "function") and reqOs.clock or safeOs.clock,
+        time = (type(reqOs) == "table" and type(reqOs.time) == "function") and reqOs.time or safeOs.time,
+        date = (type(reqOs) == "table" and type(reqOs.date) == "function") and reqOs.date or safeOs.date,
+        difftime = (type(reqOs) == "table" and type(reqOs.difftime) == "function") and reqOs.difftime or safeOs.difftime,
+    }
     local hardened = {
         _G = nil,
-        os = type(reqOs) == "table" and reqOs or safeOs,
-        debug = wrappedDebug,
+        os = (type(reqOs) == "table" and table.isfrozen(reqOs)) and table.freeze(wrappedOs) or wrappedOs,
+        debug = (type(reqDebug) == "table" and table.isfrozen(reqDebug)) and table.freeze(wrappedDebug) or wrappedDebug,
         string = type(reqString) == "table" and reqString or safeString,
         table = type(reqTable) == "table" and reqTable or safeTable,
         math = type(reqMath) == "table" and reqMath or safeMath,
         coroutine = type(reqCoroutine) == "table" and reqCoroutine or safeCoroutine,
         utf8 = type(reqUtf8) == "table" and reqUtf8 or safeUtf8,
         buffer = type(reqBuffer) == "table" and reqBuffer or safeBuffer,
-        _VERSION = rawget(requestedEnvironment, "_VERSION") or nativeRuntimeVersion,
+        _VERSION = rawget(requestedEnvironment, "_VERSION") or "Luau",
     }
     for key, value in pairs(requestedEnvironment) do
         if hardened[key] == nil and not blockedLookup[key] then
@@ -486,17 +684,18 @@ local function hardenRequestedEnvironment(requestedEnvironment)
         "Faces", "Axes", "Region3", "Region3int16", "PathWaypoint", "Rect", "Ray",
         "RaycastParams", "OverlapParams", "RaycastResult", "TweenInfo", "Random",
         "DateTime", "Font", "Content", "Secret", "SharedTable", "Path2DControlPoint",
-        "FloatCurveKey", "RotationCurveKey", "DockWidgetPluginGuiInfo", "CatalogSearchParams",
-        "SecurityCapabilities", "Enum", "task", "typeof", "time", "elapsedTime",
-        "print", "warn", "error", "assert", "pcall", "xpcall", "tostring", "tonumber",
+        "FloatCurveKey", "ValueCurveKey", "RotationCurveKey", "DockWidgetPluginGuiInfo", "CatalogSearchParams",
+        "SecurityCapabilities", "Enum", "task", "typeof", "time", "elapsedTime", "ElapsedTime",
+        "print", "warn", "error", "assert", "pcall", "xpcall", "ypcall", "tostring", "tonumber",
         "type", "select", "ipairs", "pairs", "next", "rawget", "rawset", "rawequal",
         "rawlen", "setmetatable", "getmetatable", "unpack", "bit32", "utf8", "table",
         "string", "math", "coroutine", "buffer", "os", "debug", "shared", "tick",
-        "wait", "spawn", "delay", "newproxy",
+        "wait", "Wait", "spawn", "Spawn", "delay", "Delay", "newproxy", "gcinfo", "collectgarbage", "version", "Version", "stats", "Stats",
         "cloneref", "compareinstances", "identifyexecutor", "getexecutorname", "getexecutorversion",
-        "getgenv", "getrenv", "getsenv", "getmenv", "getgc", "filtergc", "getreg",
+        "getgenv", "getrenv", "getsenv", "getmenv", "getgc", "filtergc", "getreg", "getrbase",
         "getinstances", "getnilinstances", "getscripts", "getrunningscripts", "getloadedmodules",
-        "getconnections", "firesignal", "fireclickdetector", "firetouchinterest", "fireproximityprompt",
+        "getconnections", "getconnection", "cansignalreplicate", "getsignalargumentsinfo", "getsignalwhitelist", "getbspval",
+        "firesignal", "fireclickdetector", "firetouchinterest", "fireproximityprompt",
         "replicatesignal", "hookfunction", "hookmetamethod", "restorefunction", "clonefunction",
         "newcclosure", "iscclosure", "islclosure", "isexecutorclosure", "isourclosure",
         "checkcaller", "getcallingscript", "getnamecallmethod", "setnamecallmethod",
@@ -507,7 +706,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
         "getthreadidentity", "setthreadidentity", "getidentity", "setidentity", "gethwid",
         "getfpscap", "setfpscap", "getfflag", "setfflag", "isnetworkowner",
         "setsimulationradius", "getsimulationradius", "request", "http_request", "http",
-        "crypt", "base64", "lz4compress", "lz4decompress", "bit", "Drawing", "WebSocket",
+        "crypt", "base64", "lz4compress", "lz4decompress", "bit", "Drawing", "DrawingImmediate", "WebSocket",
         "cache", "gethui", "setclipboard", "toclipboard", "getclipboard",
         "queue_on_teleport", "getcustomasset", "isrbxactive", "iswindowactive",
         "decompile", "getscriptbytecode", "getscripthash", "getfunctionhash", "getscriptclosure", "getscriptfunction",
@@ -525,16 +724,6 @@ local function hardenRequestedEnvironment(requestedEnvironment)
     hardenedEnvSet[hardened] = true
     local reqGetfenv = rawget(requestedEnvironment, "getfenv")
     local function getfenv(target)
-        if type(reqGetfenv) == "function" then
-            local tgt = (target == nil) and 2 or (type(target) == "number" and target >= 1 and (target + 1) or target)
-            local ok, res = pcall(reqGetfenv, tgt)
-            if ok and type(res) == "table" and res ~= environment and res ~= _G then
-                if res == requestedEnvironment then
-                    return hardened
-                end
-                return res
-            end
-        end
         if type(target) == "thread" or target == 0 then
             return hardened
         end
@@ -542,8 +731,22 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             target = 1
         end
         if type(target) == "number" then
-            local ok, res = pcall(hostGetfenv, target + 1)
-            if ok and type(res) == "table" and res ~= environment and res ~= _G then
+            if target < 0 then
+                error("invalid argument #1 to 'getfenv' (level must be non-negative)", 2)
+            end
+            if target ~= target or target == math.huge or target == -math.huge or target > 25000 or hostDebugInfo(target + 1, "s") == nil then
+                error("invalid argument #1 to 'getfenv' (invalid level)", 2)
+            end
+            local lvlFn = hostDebugInfo(target + 1, "f")
+            if lvlFn == nil then
+                return hardened
+            end
+            local src = hostDebugInfo(lvlFn, "s")
+            if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
+                return hardened
+            end
+            local res = hostGetfenv(target + 1)
+            if type(res) == "table" and res ~= environment and res ~= _G then
                 if res == requestedEnvironment then
                     return hardened
                 end
@@ -552,16 +755,29 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             return hardened
         end
         if type(target) == "function" then
-            local ok, res = pcall(hostGetfenv, target)
-            if ok and type(res) == "table" and res ~= environment and res ~= _G then
-                if res == requestedEnvironment then
-                    return hardened
+            local src = hostDebugInfo(target, "s")
+            if src ~= nil and src ~= "[C]" and sanitizeDebugSource(src) ~= nil then
+                local res = hostGetfenv(target)
+                if type(res) == "table" and res ~= environment and res ~= _G then
+                    if res == requestedEnvironment then
+                        return hardened
+                    end
+                    return res
                 end
-                return res
+                return hardened
+            end
+            if type(reqGetfenv) == "function" then
+                local res = reqGetfenv(target)
+                if type(res) == "table" and res ~= environment and res ~= _G then
+                    if res == requestedEnvironment then
+                        return hardened
+                    end
+                    return res
+                end
             end
             return hardened
         end
-        return hardened
+        error("invalid argument #1 to 'getfenv' (number expected, got " .. type(target) .. ")", 2)
     end
     hardened.getfenv = getfenv
     local reqGetgenv = rawget(requestedEnvironment, "getgenv")
@@ -575,17 +791,52 @@ local function hardenRequestedEnvironment(requestedEnvironment)
         end
         hardened.getgenv = getgenv
     end
-    hardened._G = hardened
+    local nativeRawequal = rawequal
+    local gTable = {}
+    hardened._G = gTable
+    hardened._ENV = hardened
     local blockedRequire = blocked("require")
     hardened.require = blockedRequire
-    local nativeRawget, nativeNext, nativePairs = rawget, next, pairs
-    local function rawget(tableValue, key)
+    local nativeRawget, nativeRawset, nativeNext, nativePairs = rawget, rawset, next, pairs
+    local reqRawget = nativeRawget(requestedEnvironment, "rawget")
+    local reqNext = nativeRawget(requestedEnvironment, "next")
+    local reqPairs = nativeRawget(requestedEnvironment, "pairs")
+    local function rawget(...)
+        local argc = select("#", ...)
+        local tableValue, key = ...
+        if argc == 0 or tableValue == nil then
+            local csrc, cline = "Script", 1
+            if hostDebugInfo then
+                for lvl = 2, 8 do
+                    local s, l = hostDebugInfo(lvl, "sl")
+                    if s == nil then break end
+                    local clean = sanitizeDebugSource(s)
+                    if clean and clean ~= "[C]" and type(l) == "number" and l > 0 then
+                        csrc = clean:gsub("^[=@]", "")
+                        cline = l
+                        break
+                    end
+                end
+            end
+            if argc == 0 then
+                error(csrc .. ":" .. tostring(cline) .. ": missing argument #1 to 'rawget' (table expected)", 0)
+            end
+            error(csrc .. ":" .. tostring(cline) .. ": invalid argument #1 to 'rawget' (table expected, got nil)", 0)
+        end
         if tableValue == hardened and blockedLookup[key] then return nil end
+        if tableValue ~= hardened and type(reqRawget) == "function" and reqRawget ~= nativeRawget then
+            return reqRawget(...)
+        end
         return nativeRawget(tableValue, key)
     end
     hardened.rawget = rawget
     local function next(iterated, previous)
-        if iterated ~= hardened then return nativeNext(iterated, previous) end
+        if iterated ~= hardened then
+            if type(reqNext) == "function" and reqNext ~= nativeNext then
+                return reqNext(iterated, previous)
+            end
+            return nativeNext(iterated, previous)
+        end
         local key, value = nativeNext(hardened, previous)
         while key ~= nil and blockedLookup[key] do
             key, value = nativeNext(hardened, key)
@@ -594,18 +845,106 @@ local function hardenRequestedEnvironment(requestedEnvironment)
     end
     hardened.next = next
     local function pairs(iterated)
-        if iterated ~= hardened then return nativePairs(iterated) end
+        if iterated ~= hardened then
+            if type(reqPairs) == "function" and reqPairs ~= nativePairs then
+                return reqPairs(iterated)
+            end
+            return nativePairs(iterated)
+        end
         return next, hardened, nil
     end
     hardened.pairs = pairs
+    if type(nativeRawget(requestedEnvironment, "getreg")) == "function" then
+        local reqTypeof = nativeRawget(requestedEnvironment, "typeof")
+        local cachedReg = nil
+        hardened.getreg = function()
+            if cachedReg ~= nil then
+                return cachedReg
+            end
+            local reg = {}
+            local mainThr = coroutine.running()
+            reg[1] = mainThr
+            reg[2] = gTable
+            reg[3] = hardened
+            for k, v in nativePairs(hardened) do
+                if type(k) == "string" and not blockedLookup[k] then
+                    local tv = type(v)
+                    local rty = (type(reqTypeof) == "function") and reqTypeof(v) or tv
+                    if tv == "function" or rty == "table" or rty == "userdata" or rty == "thread" or k == "_VERSION" then
+                        reg[k] = v
+                    end
+                end
+            end
+            reg._G = gTable
+            reg._ENV = hardened
+            reg._VERSION = nativeRawget(hardened, "_VERSION")
+            reg.mainThread = mainThr
+            cachedReg = reg
+            return cachedReg
+        end
+    end
+    if type(nativeRawget(requestedEnvironment, "getgc")) == "function" then
+        local reqTypeof = nativeRawget(requestedEnvironment, "typeof")
+        local gcKeys = {}
+        for k in nativePairs(hardened) do
+            if type(k) == "string" and not blockedLookup[k] then
+                gcKeys[#gcKeys + 1] = k
+            end
+        end
+        table.sort(gcKeys)
+        hardened.getgc = function(includeTables)
+            local out = {}
+            local seen = {}
+            local curThr = coroutine.running()
+            seen[curThr] = true
+            out[#out + 1] = curThr
+            for _, k in ipairs(gcKeys) do
+                local v = nativeRawget(hardened, k)
+                local tv = type(v)
+                local rty = (type(reqTypeof) == "function") and reqTypeof(v) or tv
+                if tv == "function" then
+                    if not seen[v] then
+                        seen[v] = true
+                        out[#out + 1] = v
+                    end
+                elseif includeTables and (rty == "table" or rty == "userdata" or rty == "thread") then
+                    if not seen[v] then
+                        seen[v] = true
+                        out[#out + 1] = v
+                    end
+                end
+            end
+            return out
+        end
+    end
+    for k, v in nativePairs(hardened) do
+        if not blockedLookup[k] and k ~= "_G" and k ~= "_ENV" then
+            nativeRawset(gTable, k, v)
+        end
+    end
+    gTable._G = gTable
+    gTable._ENV = hardened
+    local sharedEnvEq = function(a, b)
+        return nativeRawequal(a, b)
+            or (nativeRawequal(a, gTable) and nativeRawequal(b, hardened))
+            or (nativeRawequal(a, hardened) and nativeRawequal(b, gTable))
+    end
     if getmetatable(requestedEnvironment) ~= nil then
         setmetatable(hardened, {
             __index = function(_, key)
                 if blockedLookup[key] then return false end
                 return requestedEnvironment[key]
             end,
+            __eq = sharedEnvEq,
+        })
+    else
+        setmetatable(hardened, {
+            __eq = sharedEnvEq,
         })
     end
+    setmetatable(gTable, {
+        __eq = sharedEnvEq,
+    })
     return hardened
 end
 
@@ -613,7 +952,22 @@ environment.setfenv = function(target, requestedEnvironment)
     if type(requestedEnvironment) ~= "table" then
         error("setfenv: table expected", 0)
     end
-    local safeTargetEnv = requestedEnvironment == environment and environment or requestedEnvironment
+    local callerEnv = hostGetfenv(2)
+    local isEngineCaller = (callerEnv == environment)
+    if not isEngineCaller then
+        if type(target) == "function" then
+            local src = hostDebugInfo(target, "s")
+            if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
+                error("'setfenv' cannot change environment of given object", 2)
+            end
+        elseif type(target) == "number" and target >= 1 then
+            local src = hostDebugInfo(target + 1, "s")
+            if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
+                error("'setfenv' cannot change environment of given object", 2)
+            end
+        end
+    end
+    local safeTargetEnv = requestedEnvironment == environment and (isEngineCaller and environment or {}) or requestedEnvironment
     if type(target) == "function" then
         return hostSetfenv(target, safeTargetEnv)
     end
@@ -852,15 +1206,28 @@ local function checkLocalVariableLimit(source, chunkName)
 end
 
 environment.loadstring = function(source, chunkName, _mode, requestedEnvironment)
-    if type(source) == "string" and source:match("^%s*$") then
-        error("[string \"loadstring\"]:1: syntax error: unexpected symbol near '<eof>'", 2)
+    if type(source) ~= "string" then
+        error("invalid argument #1 to 'loadstring' (string expected, got " .. typeof(source) .. ")", 2)
     end
-    local limitErr = checkLocalVariableLimit(source, chunkName)
+    local cleanSrc = source
+    if cleanSrc:sub(1, 3) == "\239\187\191" then
+        cleanSrc = cleanSrc:sub(4)
+    end
+    if cleanSrc:sub(1, 4) == "\27Lua" or cleanSrc:sub(1, 3) == "\27LJ" or cleanSrc:sub(1, 1) == "\27" then
+        return nil, "Failed to load bytecode"
+    end
+    if #cleanSrc > 0 then
+        local b1 = string.byte(cleanSrc, 1)
+        if b1 <= 8 or (b1 >= 14 and b1 <= 31) or b1 == 127 then
+            return nil, "Failed to load bytecode"
+        end
+    end
+    local limitErr = checkLocalVariableLimit(cleanSrc, chunkName)
     if limitErr then
         return nil, limitErr
     end
     local targetEnvironment = hardenRequestedEnvironment(requestedEnvironment)
-    local ok, compiled = pcall(luau.load, source, {
+    local ok, compiled = pcall(luau.load, cleanSrc, {
         debugName = chunkName or "Script",
         environment = targetEnvironment,
     })

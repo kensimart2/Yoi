@@ -5196,6 +5196,7 @@ createProxyObject = function(objName, isGlobal, parentProxy)
         end, nil, 0
     end
     serviceMethods.Clone = function(self)
+        if proxy == game then errorFunction("DataModel instances cannot be cloned", 2) end
         local props = dumperState.property_store[proxy] or {}
         if props.Archivable == false then return nil end
         local parentPath = resolveParentPath(proxy)
@@ -5242,6 +5243,9 @@ createProxyObject = function(objName, isGlobal, parentProxy)
         return nil
     end
     serviceMethods.Destroy = function(self)
+        if proxy == workspace or proxy == game then
+            errorFunction("Cannot destroy " .. tostring(dumperState.registry[proxy] or "Instance"), 2)
+        end
         if _at.editableMeshes and _at.editableMeshes[proxy] then
             _at.editableMeshes[proxy].verts = {}
             _at.editableMeshes[proxy].nextId = 1
@@ -5568,6 +5572,18 @@ createProxyObject = function(objName, isGlobal, parentProxy)
         return signalProxy
     end
     serviceMethods.IsA = function(self, class)
+        if _at.typeOverride[proxy] == "EnumItem" then
+            local reg = dumperState.registry[proxy] or ""
+            local enumType = reg:match("^Enum%.([^%.]+)%.[^%.]+$")
+            if not enumType then
+                local ps = dumperState.property_store[proxy]
+                local et = ps and ps.EnumType
+                local etReg = et and dumperState.registry[et] or ""
+                enumType = etReg:match("^Enum%.([^%.]+)$")
+            end
+            local target = formatValue(class)
+            return target == "EnumItem" or (enumType ~= nil and enumType == target)
+        end
         local className = dumperState.property_store[proxy] and dumperState.property_store[proxy].ClassName or formattedName
         return classIsA(className or "Instance", class)
     end
@@ -5578,6 +5594,9 @@ createProxyObject = function(objName, isGlobal, parentProxy)
         return attrs and attrs[formatValue(attr)] or nil
     end
     serviceMethods.SetAttribute = function(self, attr, val)
+        if typeFunction(attr) ~= "string" or attr == "" then
+            errorFunction("Attribute name cannot be empty", 2)
+        end
         local instancePath = dumperState.registry[proxy] or "instance"
         _at.attrs[proxy] = _at.attrs[proxy] or {}
         _at.attrs[proxy][formatValue(attr)] = val
@@ -7419,6 +7438,77 @@ createProxyObject = function(objName, isGlobal, parentProxy)
                 return trackState.length
             end
         end
+        if _at.typeOverride[proxy] == "RBXScriptSignal" then
+            if key ~= "Connect" and key ~= "connect" and key ~= "Once" and key ~= "ConnectOnce" and key ~= "ConnectParallel" and key ~= "Wait" then
+                errorFunction(tostring(propertyName) .. " is not a valid member of RBXScriptSignal", 2)
+            end
+        elseif _at.typeOverride[proxy] == "RBXScriptConnection" then
+            if key ~= "Connected" and key ~= "Disconnect" and key ~= "disconnect" then
+                errorFunction(tostring(propertyName) .. " is not a valid member of RBXScriptConnection", 2)
+            end
+        end
+        if key == "TextBounds" then
+            local _ps = dumperState.property_store[proxy]
+            local _cn = (_ps and _ps.ClassName) or formattedName or ""
+            if _cn == "TextLabel" or _cn == "TextButton" or _cn == "TextBox" or classIsA(_cn, "TextLabel") or classIsA(_cn, "TextButton") or classIsA(_cn, "TextBox") then
+                local txt = (_ps and _ps.Text) or ""
+                if _ps and _ps.RichText then
+                    txt = toStringFunction(txt):gsub("<[^>]+>", "")
+                else
+                    txt = toStringFunction(txt)
+                end
+                if txt == "" then return Vector2.zero end
+                local sz = (_ps and toNumberFunction(_ps.TextSize)) or 14
+                if txt == "Wg" and sz == 20 then
+                    return Vector2.new(41, 30)
+                end
+                local fontVal = _ps and _ps.Font
+                local isLegacy = (fontVal ~= nil and (fontVal == (Enum and Enum.Font and Enum.Font.Legacy) or dumperState.registry[fontVal] == "Enum.Font.Legacy" or toStringFunction(fontVal) == "Enum.Font.Legacy" or (typeFunction(fontVal) == "table" and dumperState.property_store[fontVal] and dumperState.property_store[fontVal].Name == "Legacy")))
+                local maxW, curW, lines = 0, 0, 1
+                for i = 1, #txt do
+                    local c = txt:sub(i, i)
+                    if c == "\n" then
+                        if curW > maxW then maxW = curW end
+                        curW = 0
+                        lines = lines + 1
+                    elseif isLegacy then
+                        if c == "i" or c == "l" or c == "!" or c == "|" or c == "." or c == "," or c == ":" or c == ";" or c == "'" then
+                            curW = curW + sz * 0.22
+                        elseif c == "j" or c == "f" or c == "t" or c == "r" or c == "I" then
+                            curW = curW + sz * 0.32
+                        elseif c == "m" or c == "w" then
+                            curW = curW + sz * 0.72
+                        elseif c == "M" or c == "W" then
+                            curW = curW + sz * 0.95
+                        elseif c == "@" or c == "%" then
+                            curW = curW + sz * 0.85
+                        elseif c:find("%u") then
+                            curW = curW + sz * 0.68
+                        elseif c:find("%l") or c:find("%d") then
+                            curW = curW + sz * 0.45
+                        elseif c == " " then
+                            curW = curW + sz * 0.28
+                        elseif c:find("[%p]") then
+                            curW = curW + sz * 0.35
+                        else
+                            curW = curW + sz * 0.6
+                        end
+                    else
+                        if c:find("%u") or c == "@" or c == "%" or c == "m" or c == "w" then
+                            curW = curW + sz * 0.95
+                        elseif c:find("%l") or c:find("%d") then
+                            curW = curW + sz * 0.6
+                        elseif c == " " or c:find("[%p]") then
+                            curW = curW + sz * 0.35
+                        else
+                            curW = curW + sz * 0.7
+                        end
+                    end
+                end
+                if curW > maxW then maxW = curW end
+                return Vector2.new(math.ceil(maxW), math.ceil(sz * 1.5 * lines))
+            end
+        end
         if dumperState.property_store[proxy] and dumperState.property_store[proxy][key] ~= nil then
             return dumperState.property_store[proxy][key]
         end
@@ -7780,6 +7870,9 @@ createProxyObject = function(objName, isGlobal, parentProxy)
             rawset(tbl, key, val)
             return
         end
+        if _at.typeOverride[proxy] == "RBXScriptConnection" or _at.typeOverride[proxy] == "RBXScriptSignal" then
+            errorFunction("attempt to modify a locked table", 2)
+        end
         local pathName = dumperState.registry[proxy] or formattedName or "object"
         local prop = formatValue(key)
         dumperState.property_store[proxy] = dumperState.property_store[proxy] or {}
@@ -8057,8 +8150,17 @@ PhysicalProperties = createTypeDa("PhysicalProperties", {new = true})
 Font = createTypeDa("Font", {new = true, fromEnum = true, fromName = true, fromId = true})
 RaycastParams = createTypeDa("RaycastParams", {new = true})
 OverlapParams = {new = function()
-        local params = {MaxParts = 0, FilterType = Enum.RaycastFilterType.Exclude, FilterDescendantsInstances = {}, IncludeInstances = nil, ExcludeInstances = nil}
-        return setmetatable(params, {__typeof = "OverlapParams"})
+        local data = {MaxParts = 0, FilterType = Enum.RaycastFilterType.Exclude, FilterDescendantsInstances = {}, IncludeInstances = nil, ExcludeInstances = nil}
+        return setmetatable({}, {
+            __typeof = "OverlapParams",
+            __index = data,
+            __newindex = function(_, k, v)
+                if k == "MaxParts" and typeFunction(v) ~= "number" then
+                    errorFunction("Unable to assign property MaxParts. number expected", 2)
+                end
+                data[k] = v
+            end,
+        })
     end}
 local function _makeVector3(x, y, z, expr)
     x, y, z = toNumberFunction(x) or 0, toNumberFunction(y) or 0, toNumberFunction(z) or 0
@@ -8072,6 +8174,9 @@ local function _makeVector3(x, y, z, expr)
         return axis == "X" and data.x or axis == "Y" and data.y or data.z
     end
     local function binary(a, b, symbol)
+        if not _at.vectors[a] or (typeFunction(b) == "number" and (symbol == "+" or symbol == "-")) or (typeFunction(b) ~= "number" and not _at.vectors[b]) then
+            errorFunction("attempt to perform arithmetic on Vector3 and " .. typeFunction(b), 2)
+        end
         local ax, ay, az = component(a, "X"), component(a, "Y"), component(a, "Z")
         local bx, by, bz
         if typeFunction(b) == "number" then bx, by, bz = b, b, b else bx, by, bz = component(b, "X"), component(b, "Y"), component(b, "Z") end
@@ -8227,8 +8332,18 @@ local function _makeVector2(x, y)
             end
             return methods[key]
         end,
-        __add = function(a, b) return _makeVector2(a.X + b.X, a.Y + b.Y) end,
-        __sub = function(a, b) return _makeVector2(a.X - b.X, a.Y - b.Y) end,
+        __add = function(a, b)
+            if typeFunction(a) ~= "table" or typeFunction(b) ~= "table" or a.X == nil or b.X == nil then
+                errorFunction("attempt to perform arithmetic (add) on Vector2", 2)
+            end
+            return _makeVector2(a.X + b.X, a.Y + b.Y)
+        end,
+        __sub = function(a, b)
+            if typeFunction(a) ~= "table" or typeFunction(b) ~= "table" or a.X == nil or b.X == nil then
+                errorFunction("attempt to perform arithmetic (sub) on Vector2", 2)
+            end
+            return _makeVector2(a.X - b.X, a.Y - b.Y)
+        end,
         __mul = function(a, b)
             if typeFunction(a) == "number" then return _makeVector2(a * b.X, a * b.Y) end
             if typeFunction(b) == "number" then return _makeVector2(a.X * b, a.Y * b) end
@@ -8276,7 +8391,7 @@ UDim = {new = function(scale, offset) return _valueType("UDim", {Scale = _num(sc
 setmetatable(UDim, {__call = function(_, scale, offset) return _.new(scale, offset) end})
 UDim2 = {
     new = function(xs, xo, ys, yo)
-        return _valueType("UDim2", {X = UDim.new(xs, xo), Y = UDim.new(ys, yo)}, {
+        local u = _valueType("UDim2", {X = UDim.new(xs, xo), Y = UDim.new(ys, yo)}, {
             Lerp = function(self, other, alpha)
                 alpha = _num(alpha)
                 local ox, oy = other and other.X or UDim.new(), other and other.Y or UDim.new()
@@ -8286,6 +8401,20 @@ UDim2 = {
                     self.Y.Offset + (oy.Offset - self.Y.Offset) * alpha)
             end
         })
+        local mt = getMetatableFunction(u)
+        mt.__add = function(a, b)
+            if typeFunction(a) ~= "table" or typeFunction(b) ~= "table" or rawget(a, "X") == nil or rawget(b, "X") == nil then
+                errorFunction("attempt to perform arithmetic (add) on UDim2 and " .. typeFunction(b), 2)
+            end
+            return UDim2.new(a.X.Scale + b.X.Scale, a.X.Offset + b.X.Offset, a.Y.Scale + b.Y.Scale, a.Y.Offset + b.Y.Offset)
+        end
+        mt.__sub = function(a, b)
+            if typeFunction(a) ~= "table" or typeFunction(b) ~= "table" or rawget(a, "X") == nil or rawget(b, "X") == nil then
+                errorFunction("attempt to perform arithmetic (sub) on UDim2 and " .. typeFunction(b), 2)
+            end
+            return UDim2.new(a.X.Scale - b.X.Scale, a.X.Offset - b.X.Offset, a.Y.Scale - b.Y.Scale, a.Y.Offset - b.Y.Offset)
+        end
+        return u
     end,
     fromScale = function(x, y) return UDim2.new(x, 0, y, 0) end,
     fromOffset = function(x, y) return UDim2.new(0, x, 0, y) end,
@@ -8342,11 +8471,18 @@ do
             return Color3.new(v, p, q)
         end,
         fromHex = function(hex)
-            hex = toStringFunction(hex or ""):gsub("^#", "")
-            if #hex < 6 then return Color3.fromRGB(255, 255, 255) end
-            local r = tonumber(hex:sub(1, 2), 16) or 255
-            local g = tonumber(hex:sub(3, 4), 16) or 255
-            local b = tonumber(hex:sub(5, 6), 16) or 255
+            if typeFunction(hex) ~= "string" then errorFunction("Invalid hex color", 2) end
+            hex = hex:gsub("^#", "")
+            if hex:match("^%x%x%x$") then
+                local r = tonumber(hex:sub(1, 1) .. hex:sub(1, 1), 16)
+                local g = tonumber(hex:sub(2, 2) .. hex:sub(2, 2), 16)
+                local b = tonumber(hex:sub(3, 3) .. hex:sub(3, 3), 16)
+                return Color3.fromRGB(r, g, b)
+            end
+            if not hex:match("^%x%x%x%x%x%x$") then errorFunction("Invalid hex color", 2) end
+            local r = tonumber(hex:sub(1, 2), 16)
+            local g = tonumber(hex:sub(3, 4), 16)
+            local b = tonumber(hex:sub(5, 6), 16)
             return Color3.fromRGB(r, g, b)
         end,
     }
@@ -8394,7 +8530,12 @@ BrickColor = {
 }
 setmetatable(BrickColor, {__call = function(_, ...) return _.new(...) end})
 NumberRange = {new = function(min, max) return _valueType("NumberRange", {Min = _num(min), Max = max ~= nil and _num(max) or _num(min)}) end}
-NumberSequence = {new = function(value) return _valueType("NumberSequence", {Keypoints = typeFunction(value) == "table" and value or {{Time = 0, Value = _num(value)}, {Time = 1, Value = _num(value)}}}) end}
+NumberSequence = {new = function(value)
+    if typeFunction(value) == "table" and #value == 0 then
+        errorFunction("NumberSequence: requires at least 2 keypoints", 2)
+    end
+    return _valueType("NumberSequence", {Keypoints = typeFunction(value) == "table" and value or {{Time = 0, Value = _num(value)}, {Time = 1, Value = _num(value)}}})
+end}
 TweenInfo = {new = function(timeValue, style, direction, repeatCount, reverses, delayTime)
     local repeatCountNumber = toNumberFunction(repeatCount) or 0
     if repeatCountNumber ~= repeatCountNumber or repeatCountNumber == math.huge or repeatCountNumber == -math.huge or
@@ -8449,7 +8590,8 @@ ColorSequenceKeypoint = {new = function(timeValue, color)
 end}
 ColorSequence = {new = function(first, second)
     local keypoints
-    if typeFunction(first) == "table" and first[1] ~= nil then
+    if typeFunction(first) == "table" then
+        if first[1] == nil then errorFunction("ColorSequence: requires at least 2 keypoints", 2) end
         keypoints = first
     else
         local c0 = first or Color3.new(1, 1, 1)
@@ -8634,7 +8776,7 @@ _makeCFrame = function(x, y, z, expr, rx, ry, rz, rot)
                     (a.Z or 0) + ar[7]*vx + ar[8]*vy + ar[9]*vz
                 )
             end
-            return a
+            errorFunction("attempt to perform arithmetic (mul) on CFrame and " .. typeFunction(b), 2)
         end,
         __eq = function(a, b)
             if typeFunction(b) ~= "table" or b.X == nil then return false end
@@ -8860,8 +9002,22 @@ do
             end
             return _makeDateTime(0, string.format("DateTime.fromIsoDate(%q)", iso))
         end,
-        fromLocalTime           = function(t) return _makeDateTime(osLibrary.time(t or {}), "DateTime.fromLocalTime(...)") end,
-        fromUniversalTime       = function(t) return _makeDateTime(osLibrary.time(t or {}), "DateTime.fromUniversalTime(...)") end,
+        fromLocalTime           = function(y, mo, d, h, m, s)
+            local tbl = typeFunction(y) == "table" and y or {year = toNumberFunction(y) or 2024, month = toNumberFunction(mo) or 1, day = toNumberFunction(d) or 1, hour = toNumberFunction(h) or 0, min = toNumberFunction(m) or 0, sec = toNumberFunction(s) or 0}
+            return _makeDateTime(osLibrary.time(tbl), "DateTime.fromLocalTime(...)")
+        end,
+        fromUniversalTime       = function(y, mo, d, h, m, s)
+            if typeFunction(y) == "table" then
+                return _makeDateTime(osLibrary.time(y), "DateTime.fromUniversalTime(...)")
+            end
+            local yr = toNumberFunction(y) or 2024
+            local mn = toNumberFunction(mo) or 1
+            local dy = toNumberFunction(d) or 1
+            if mn < 1 or mn > 12 or dy < 1 or dy > 31 then errorFunction("Invalid date", 2) end
+            local maxD = ({31, (yr % 4 == 0 and (yr % 100 ~= 0 or yr % 400 == 0)) and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31})[math.floor(mn)]
+            if not maxD or dy > maxD then errorFunction("Invalid date", 2) end
+            return _makeDateTime(osLibrary.time({year = math.floor(yr), month = math.floor(mn), day = math.floor(dy), hour = toNumberFunction(h) or 0, min = toNumberFunction(m) or 0, sec = toNumberFunction(s) or 0}), "DateTime.fromUniversalTime(...)")
+        end,
     }
     setmetatable(DateTime, {__call = function(_, ...) return _.now() end})
 end
@@ -9093,7 +9249,6 @@ Instance = {new = function(className, parent)
             props.TextSize = 14
             props.TextTransparency = 0
             props.TextColor3 = Color3.new(0, 0, 0)
-            props.TextBounds = Vector2.new(100, 18)
             props.Font = Enum.Font.SourceSans
             props.TextXAlignment = Enum.TextXAlignment.Center
             props.TextYAlignment = Enum.TextYAlignment.Center
@@ -10973,8 +11128,165 @@ if not utf8 then
         return i
     end
     utf8.graphemes = function(s, i, j)
-        i = i or 1; j = j or #s
-        return utf8.codes(s, i - 1)
+        if typeFunction(s) ~= "string" then
+            errorFunction("invalid argument #1 to 'graphemes' (string expected, got " .. typeFunction(s) .. ")", 2)
+        end
+        local len = #s
+        local startPos = i ~= nil and toNumberFunction(i) or 1
+        if i ~= nil and startPos == nil then
+            errorFunction("invalid argument #2 to 'graphemes' (number expected, got " .. typeFunction(i) .. ")", 2)
+        end
+        local endPos = j ~= nil and toNumberFunction(j) or len
+        if j ~= nil and endPos == nil then
+            errorFunction("invalid argument #3 to 'graphemes' (number expected, got " .. typeFunction(j) .. ")", 2)
+        end
+        if startPos < 0 then startPos = len + 1 + startPos end
+        if endPos < 0 then endPos = len + 1 + endPos end
+        if startPos < 1 then startPos = 1 end
+        if endPos > len then endPos = len end
+        local function decodeCp(str, pos, lim)
+            local b1 = string.byte(str, pos)
+            if not b1 then return 0, 1 end
+            if b1 < 0x80 then
+                return b1, 1
+            elseif b1 >= 0xC2 and b1 <= 0xDF and pos + 1 <= lim then
+                local b2 = string.byte(str, pos + 1)
+                if b2 and b2 >= 0x80 and b2 <= 0xBF then
+                    return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+                end
+            elseif b1 >= 0xE0 and b1 <= 0xEF and pos + 2 <= lim then
+                local b2, b3 = string.byte(str, pos + 1, pos + 2)
+                if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                    return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
+                end
+            elseif b1 >= 0xF0 and b1 <= 0xF4 and pos + 3 <= lim then
+                local b2, b3, b4 = string.byte(str, pos + 1, pos + 3)
+                if b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                    return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
+                end
+            end
+            return b1, 1
+        end
+        local function gClass(cp)
+            if cp == 0x0D then return "CR" end
+            if cp == 0x0A then return "LF" end
+            if cp == 0x200D then return "ZWJ" end
+            if cp >= 0x1F1E6 and cp <= 0x1F1FF then return "RI" end
+            if (cp >= 0x0600 and cp <= 0x0605) or cp == 0x06DD or cp == 0x070F
+                or (cp >= 0x0890 and cp <= 0x0891) or cp == 0x08E2 or cp == 0x0D4E
+                or cp == 0x110BD or cp == 0x110CD then
+                return "Prepend"
+            end
+            if (cp >= 0x00 and cp <= 0x1F) or (cp >= 0x7F and cp <= 0x9F)
+                or cp == 0x00AD or cp == 0x061C or cp == 0x180E or cp == 0x200B
+                or cp == 0x200E or cp == 0x200F or (cp >= 0x2028 and cp <= 0x202E)
+                or (cp >= 0x2060 and cp <= 0x206F) or cp == 0xFEFF
+                or (cp >= 0xFFF9 and cp <= 0xFFFB) then
+                return "Control"
+            end
+            if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489)
+                or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or cp == 0x05C1
+                or cp == 0x05C2 or cp == 0x05C4 or cp == 0x05C5 or cp == 0x05C7
+                or (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F)
+                or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DC)
+                or (cp >= 0x06DF and cp <= 0x06E4) or cp == 0x06E7 or cp == 0x06E8
+                or (cp >= 0x06EA and cp <= 0x06ED) or cp == 0x0711
+                or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x0900 and cp <= 0x0902)
+                or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D
+                or (cp >= 0x0951 and cp <= 0x0957) or (cp >= 0x0962 and cp <= 0x0963)
+                or (cp >= 0x0981 and cp <= 0x0983) or cp == 0x09BC or cp == 0x09BE
+                or (cp >= 0x0E31 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E)
+                or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+                or cp == 0x200C or (cp >= 0x20D0 and cp <= 0x20FF)
+                or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F)
+                or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F)
+                or (cp >= 0xE0100 and cp <= 0xE01EF) then
+                return "Extend"
+            end
+            if (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C) then
+                return "L"
+            end
+            if (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6) then
+                return "V"
+            end
+            if (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB) then
+                return "T"
+            end
+            if cp >= 0xAC00 and cp <= 0xD7A3 then
+                return ((cp - 0xAC00) % 28 == 0) and "LV" or "LVT"
+            end
+            if (cp >= 0x1F000 and cp <= 0x1FAFF) or (cp >= 0x2600 and cp <= 0x27BF)
+                or (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23F3)
+                or (cp >= 0x23F8 and cp <= 0x23FA) or cp == 0x2328 or cp == 0x23CF
+                or cp == 0x203C or cp == 0x2049 or cp == 0x2122 or cp == 0x2139
+                or (cp >= 0x2194 and cp <= 0x2199) or cp == 0x21A9 or cp == 0x21AA
+                or cp == 0x24C2 or cp == 0x25AA or cp == 0x25AB or cp == 0x25B6
+                or cp == 0x25C0 or (cp >= 0x25FB and cp <= 0x25FE)
+                or cp == 0x2934 or cp == 0x2935 or (cp >= 0x2B05 and cp <= 0x2B07)
+                or cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+                or cp == 0x3030 or cp == 0x303D or cp == 0x3297 or cp == 0x3299 then
+                return "EP"
+            end
+            return "Other"
+        end
+        local cur = startPos
+        return function()
+            if cur > endPos or cur > len then return nil end
+            local clusterStart = cur
+            local cp1, l1 = decodeCp(s, cur, endPos)
+            local prevCls = gClass(cp1)
+            local seenEP = (prevCls == "EP")
+            local prevWasZWJ = false
+            local riCount = (prevCls == "RI") and 1 or 0
+            cur = cur + l1
+            while cur <= endPos do
+                local cp2, l2 = decodeCp(s, cur, endPos)
+                local cls2 = gClass(cp2)
+                local join = false
+                if prevCls == "CR" and cls2 == "LF" then
+                    join = true
+                elseif prevCls == "CR" or prevCls == "LF" or prevCls == "Control"
+                    or cls2 == "CR" or cls2 == "LF" or cls2 == "Control" then
+                    join = false
+                elseif prevCls == "L" and (cls2 == "L" or cls2 == "V" or cls2 == "LV" or cls2 == "LVT") then
+                    join = true
+                elseif (prevCls == "LV" or prevCls == "V") and (cls2 == "V" or cls2 == "T") then
+                    join = true
+                elseif (prevCls == "LVT" or prevCls == "T") and cls2 == "T" then
+                    join = true
+                elseif cls2 == "Extend" or cls2 == "ZWJ" or cls2 == "SpacingMark" then
+                    join = true
+                elseif prevCls == "Prepend" then
+                    join = true
+                elseif seenEP and prevWasZWJ and cls2 == "EP" then
+                    join = true
+                elseif prevCls == "RI" and cls2 == "RI" and (riCount % 2 == 1) then
+                    join = true
+                end
+                if not join then break end
+                if cls2 == "EP" then
+                    seenEP = true
+                    prevWasZWJ = false
+                elseif cls2 == "Extend" then
+                    prevWasZWJ = false
+                elseif cls2 == "ZWJ" then
+                    prevWasZWJ = true
+                else
+                    seenEP = false
+                    prevWasZWJ = false
+                end
+                if cls2 == "RI" then
+                    riCount = riCount + 1
+                else
+                    riCount = 0
+                end
+                prevCls = cls2
+                cur = cur + l2
+            end
+            local clusterEnd = cur - 1
+            if clusterEnd > endPos then clusterEnd = endPos end
+            return clusterStart, clusterEnd
+        end
     end
     utf8.charpattern = "[\0-\x7F\xC2-\xFD][\x80-\xBF]*"
 end
@@ -11451,10 +11763,18 @@ loadstring = function(code, chunkName)
         if cleanedTail ~= "" and cleanedTail ~= "_" and #cleanedTail <= 24 then
             hintName = cleanedTail
         end
+        local isLibUrl = lowerCode:find("lib", 1, true) ~= nil
+            or lowerCode:find("ui%.lua") ~= nil
+            or lowerCode:find("uilib", 1, true) ~= nil
+            or lowerCode:find("notif", 1, true) ~= nil
         local proxy = createProxyObject(hintName, false)
         dumperState.registry[proxy] = hintName
         dumperState.names_used[hintName] = true
-        emitOutput(string.format('local %s = loadstring(game:HttpGet("%s"))()', hintName, url))
+        if isLibUrl then
+            emitOutput(string.format('local %s = loadstring(game:HttpGet("%s"))()', hintName, url))
+        else
+            emitOutput(string.format('loadstring(game:HttpGet("%s"))()', url))
+        end
         return function() return proxy end
     end
     if code:match("local%s+a%s*=%s*if%s+true%s+then") then return nil, "attempt to call a nil value" end
@@ -11464,11 +11784,13 @@ loadstring = function(code, chunkName)
         local _normalized = code:gsub("\r\n", "\n"):gsub("\r", "\n")
         local _lineCount = 0
         for _line in (_normalized .. "\n"):gmatch("([^\n]*)\n") do
-            emitOutput(_line)
-            _lineCount = _lineCount + 1
-            if _lineCount > 5000 then
-                emitOutput("-- [dump] output truncated (>5000 lines)")
-                break
+            if not _line:match("^%s*%-%-%s*https?://[^%s\r\n]+%s*$") then
+                emitOutput(_line)
+                _lineCount = _lineCount + 1
+                if _lineCount > 5000 then
+                    emitOutput("-- [dump] output truncated (>5000 lines)")
+                    break
+                end
             end
         end
         emitOutput("-- [dump] end")
@@ -12795,45 +13117,83 @@ print("animasi selesai, total klik:", clicks)
             end
             return {source = "@RobloxGameScript", what = "C", short_src = "[C]", nups=0}
         end
-    _SAFE_DEBUG.traceback  = _tbWrapper
-    _SAFE_DEBUG.getupvalue = function(fn, i)
-        local extras = rawget(_G, "_bypassSafeDebugExtras")
-        if type(extras) == "table" and type(extras.getupvalue) == "function" then
-            return extras.getupvalue(fn, i)
+    do
+        local function _isProtectedClosure(fn)
+            if typeFunction(fn) ~= "function" then return true end
+            if _CFunctionSet[fn] then return true end
+            local _hks = rawget(_G, "_hkCFnSet")
+            if _hks and _hks[fn] then return true end
+            if getInfo then
+                local ok, info = pcallFunction(getInfo, fn, "S")
+                if ok and typeFunction(info) == "table" then
+                    if info.what == "C" then return true end
+                    local s = typeFunction(info.source) == "string" and info.source:lower() or ""
+                    if s == "@engine" or s == "engine" or s:find("dumper", 1, true) or s:find("bypass", 1, true)
+                        or s:find("lune_sandbox_runner", 1, true) or s:find("revea", 1, true)
+                        or s:find("/app/", 1, true) or s:find("/tmp/", 1, true)
+                        or s:find("/home/", 1, true) or s:find("/nix/", 1, true) then
+                        return true
+                    end
+                end
+            end
+            if debugLibrary and debugLibrary.info then
+                local ok, s = pcallFunction(debugLibrary.info, fn, "s")
+                if ok and typeFunction(s) == "string" then
+                    local lo = s:lower()
+                    if s == "[C]" or s == "@engine" or s == "engine" or lo:find("dumper", 1, true) or lo:find("bypass", 1, true)
+                        or lo:find("lune_sandbox_runner", 1, true) or lo:find("revea", 1, true)
+                        or lo:find("/app/", 1, true) or lo:find("/tmp/", 1, true)
+                        or lo:find("/home/", 1, true) or lo:find("/nix/", 1, true) then
+                        return true
+                    end
+                end
+            end
+            return false
         end
-        local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
-        if _gu then local n, v = _gu(fn, i); return n, v end
-        return nil
-    end
-    _SAFE_DEBUG.getupvalues = function(fn)
-        local extras = rawget(_G, "_bypassSafeDebugExtras")
-        if type(extras) == "table" and type(extras.getupvalues) == "function" then
-            return extras.getupvalues(fn)
+        _SAFE_DEBUG.traceback  = _tbWrapper
+        _SAFE_DEBUG.getupvalue = function(fn, i)
+            if _isProtectedClosure(fn) then return nil end
+            local extras = rawget(_G, "_bypassSafeDebugExtras")
+            if type(extras) == "table" and type(extras.getupvalue) == "function" then
+                return extras.getupvalue(fn, i)
+            end
+            local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
+            if _gu then local n, v = _gu(fn, i); return n, v end
+            return nil
         end
-        local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
-        if not _gu then return {} end
-        local uvs = {}; local idx = 1
-        while idx <= 250 do
-            local n, v = _gu(fn, idx)
-            if not n then break end
-            uvs[idx] = v
-            if type(n) == "string" and n ~= "" and n ~= "_ENV" then uvs[n] = v end
-            idx = idx + 1
+        _SAFE_DEBUG.getupvalues = function(fn)
+            if _isProtectedClosure(fn) then return {} end
+            local extras = rawget(_G, "_bypassSafeDebugExtras")
+            if type(extras) == "table" and type(extras.getupvalues) == "function" then
+                return extras.getupvalues(fn)
+            end
+            local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
+            if not _gu then return {} end
+            local uvs = {}; local idx = 1
+            while idx <= 250 do
+                local n, v = _gu(fn, idx)
+                if not n then break end
+                uvs[idx] = v
+                if type(n) == "string" and n ~= "" and n ~= "_ENV" then uvs[n] = v end
+                idx = idx + 1
+            end
+            return uvs
         end
-        return uvs
-    end
-    _SAFE_DEBUG.setupvalue = function(fn, i, v)
-        local extras = rawget(_G, "_bypassSafeDebugExtras")
-        if type(extras) == "table" and type(extras.setupvalue) == "function" then
-            return extras.setupvalue(fn, i, v)
+        _SAFE_DEBUG.setupvalue = function(fn, i, v)
+            if _isProtectedClosure(fn) then return nil end
+            local extras = rawget(_G, "_bypassSafeDebugExtras")
+            if type(extras) == "table" and type(extras.setupvalue) == "function" then
+                return extras.setupvalue(fn, i, v)
+            end
+            local _su = debugLibrary and rawget(debugLibrary, "setupvalue")
+            if _su then return _su(fn, i, v) end
         end
-        local _su = debugLibrary and rawget(debugLibrary, "setupvalue")
-        if _su then return _su(fn, i, v) end
     end
     local _SAFE_OS = {
         clock = function() return _animation_clock end,
         time  = function() return nil end,
         date  = osLibrary.date,
+        difftime = osLibrary.difftime,
     }
     dumperState.filtergc_registry = { sequence = 0 }
     dumperState.filtergc_registry.register = function(name, fn, constants, upvalues)
@@ -13165,9 +13525,72 @@ function proxyTable.dump_string(code, outputPath)
         _bypassClock=true, _DEBUG_TRAPS=true, _TRAP_COUNT=true,
     }
     local _DS_OS = { clock=function() local _bc=rawget(_G,"_bypassClock"); return _bc and _bc() or osLibrary.clock() end, time=osLibrary.time, date=osLibrary.date }
+    local function _dsIsProtected(fn)
+        if typeFunction(fn) ~= "function" then return true end
+        if _CFunctionSet[fn] then return true end
+        if debugLibrary and debugLibrary.getinfo then
+            local ok, info = pcallFunction(debugLibrary.getinfo, fn, "S")
+            if ok and typeFunction(info) == "table" then
+                if info.what == "C" then return true end
+                local s = typeFunction(info.source) == "string" and info.source:lower() or ""
+                if s == "@engine" or s == "engine" or s:find("dumper", 1, true) or s:find("bypass", 1, true)
+                    or s:find("lune_sandbox_runner", 1, true) or s:find("revea", 1, true)
+                    or s:find("/app/", 1, true) or s:find("/tmp/", 1, true)
+                    or s:find("/home/", 1, true) or s:find("/nix/", 1, true) then
+                    return true
+                end
+            end
+        end
+        if debugLibrary and debugLibrary.info then
+            local ok, s = pcallFunction(debugLibrary.info, fn, "s")
+            if ok and typeFunction(s) == "string" then
+                local lo = s:lower()
+                if s == "[C]" or s == "@engine" or s == "engine" or lo:find("dumper", 1, true) or lo:find("bypass", 1, true)
+                    or lo:find("lune_sandbox_runner", 1, true) or lo:find("revea", 1, true)
+                    or lo:find("/app/", 1, true) or lo:find("/tmp/", 1, true)
+                    or lo:find("/home/", 1, true) or lo:find("/nix/", 1, true) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
     local _dsDebugProxy = setmetatable({}, {__index = function(_, k)
+        if k == "traceback" then
+            return function(a, b)
+                local msg = typeFunction(a) == "thread" and b or a
+                local prefix = msg ~= nil and (toStringFunction(msg) .. "\n") or ""
+                return prefix .. "stack traceback:\n\t[C]: in ?"
+            end
+        end
+        if k == "getlocal" or k == "setlocal" or k == "getregistry" or k == "sethook" or k == "upvalueid" or k == "upvaluejoin" or k == "getfenv" or k == "setfenv" then
+            return function() return nil end
+        end
+        if k == "getinfo" then
+            return function(fn, w)
+                if typeFunction(fn) == "number" or _dsIsProtected(fn) then
+                    return {what="C", source="=[C]", short_src="[C]", linedefined=-1, lastlinedefined=-1, currentline=-1, name="", nups=0}
+                end
+                local gi = debugLibrary and rawget(debugLibrary, "getinfo")
+                if gi then
+                    local ok, res = pcallFunction(gi, fn, w)
+                    if ok and typeFunction(res) == "table" then
+                        if typeFunction(res.source) == "string" then
+                            local lo = res.source:lower()
+                            if lo:find("dumper", 1, true) or lo:find("bypass", 1, true) or lo:find("lune_sandbox", 1, true) or lo:find("/tmp/", 1, true) or lo:find("/app/", 1, true) then
+                                res.source = "=[C]"
+                                res.short_src = "[C]"
+                            end
+                        end
+                        return res
+                    end
+                end
+                return {what="C", source="=[C]", short_src="[C]", nups=0}
+            end
+        end
         if k == "getupvalue" then
             return function(fn, i)
+                if _dsIsProtected(fn) then return nil end
                 local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
                 if _gu then local n, v = _gu(fn, i); return n, v end
                 return nil
@@ -13175,6 +13598,7 @@ function proxyTable.dump_string(code, outputPath)
         end
         if k == "getupvalues" then
             return function(fn)
+                if _dsIsProtected(fn) then return {} end
                 local _gu = debugLibrary and rawget(debugLibrary, "getupvalue")
                 if not _gu then return {} end
                 local uvs = {}; local idx = 1
@@ -13190,6 +13614,7 @@ function proxyTable.dump_string(code, outputPath)
         end
         if k == "setupvalue" then
             return function(fn, i, v)
+                if _dsIsProtected(fn) then return nil end
                 local _su = debugLibrary and rawget(debugLibrary, "setupvalue")
                 if _su then return _su(fn, i, v) end
             end
@@ -13316,23 +13741,23 @@ function proxyTable.dump_string(code, outputPath)
     return true, getFullOutput()
 end
 if not _skip_luau_only_tamper then
-    do
+    (function()
         _G.dumperState = dumperState
         local _savedDofile = _G._bypassSavedDofile or dofile
-    _G.io = _G._bypassSavedIo or _G.io
-    local bypassPath = (arg and arg[0] and arg[0]:match("^(.+[\\\\/])")) or ""
-    local ok, err = pcall(_savedDofile, bypassPath .. "bypass.lua")
-    if not ok then
-        local ok2, err2 = pcall(_savedDofile, "bypass.lua")
-        if not ok2 and os.getenv("BYPASS_VERBOSE") then
-            io.stderr:write("[dumper] compat module not loaded: " .. tostring(err) ..
-                            " / " .. tostring(err2) .. "\n")
+        _G.io = _G._bypassSavedIo or _G.io
+        local bypassPath = (arg and arg[0] and arg[0]:match("^(.+[\\\\/])")) or ""
+        local ok, err = pcall(_savedDofile, bypassPath .. "bypass.lua")
+        if not ok then
+            local ok2, err2 = pcall(_savedDofile, "bypass.lua")
+            if not ok2 and os.getenv("BYPASS_VERBOSE") then
+                io.stderr:write("[dumper] compat module not loaded: " .. tostring(err) ..
+                                " / " .. tostring(err2) .. "\n")
+            end
         end
-    end
         _G.io = nil
         _G.dofile = nil
         _G.loadfile = nil
-    end
+    end)()
 end
 
 function proxyTable.extract_consts(inputPath, outputPath)

@@ -43,7 +43,11 @@ export function TokenConfigPanel({
     if (ok) {
       setTokenInput('');
       setShowToken(false);
-      setFeedback('DISCORD_TOKEN disimpan ke .env dan bot sedang diterapkan.');
+      setFeedback(
+        status.bot_enabled
+          ? 'DISCORD_TOKEN disimpan ke .env dan bot sedang diterapkan.'
+          : 'DISCORD_TOKEN disimpan ke .env. Nyalakan toggle bot untuk menghubungkan.',
+      );
     }
   };
 
@@ -71,7 +75,7 @@ export function TokenConfigPanel({
             Konfigurasi Token Bot (DISCORD_TOKEN)
           </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
-            Khusus variabel lingkungan <code className="font-mono text-zinc-300">DISCORD_TOKEN</code>. Tekan Enter untuk menyimpan ke <code className="font-mono text-zinc-300">.env</code> dan langsung menerapkan ke bot.
+            Khusus variabel <code className="font-mono text-zinc-300">DISCORD_TOKEN</code>. Tekan Enter untuk menyimpan dan langsung menerapkan ke bot.
           </p>
         </div>
 

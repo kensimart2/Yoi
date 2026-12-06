@@ -11,3 +11,4 @@ deps/
 __pycache__/
 *.pyc
 .tools/
+.bot_control_state.json

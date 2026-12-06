@@ -3267,12 +3267,165 @@ local function _install_early_guard_compat()
     if type(utf8) == "table" then
         utf8.nfdnormalize = utf8.nfdnormalize or function(value) return value end
         utf8.nfcnormalize = utf8.nfcnormalize or function(value) return value end
-        utf8.graphemes = utf8.graphemes or function(value)
-            local index = 0
-            local text = tostring(value or "")
+        utf8.graphemes = utf8.graphemes or function(s, i, j)
+            if type(s) ~= "string" then
+                error("invalid argument #1 to 'graphemes' (string expected, got " .. type(s) .. ")", 2)
+            end
+            local len = #s
+            local startPos = i ~= nil and tonumber(i) or 1
+            if i ~= nil and startPos == nil then
+                error("invalid argument #2 to 'graphemes' (number expected, got " .. type(i) .. ")", 2)
+            end
+            local endPos = j ~= nil and tonumber(j) or len
+            if j ~= nil and endPos == nil then
+                error("invalid argument #3 to 'graphemes' (number expected, got " .. type(j) .. ")", 2)
+            end
+            if startPos < 0 then startPos = len + 1 + startPos end
+            if endPos < 0 then endPos = len + 1 + endPos end
+            if startPos < 1 then startPos = 1 end
+            if endPos > len then endPos = len end
+            local function decodeCp(str, pos, lim)
+                local b1 = string.byte(str, pos)
+                if not b1 then return 0, 1 end
+                if b1 < 0x80 then
+                    return b1, 1
+                elseif b1 >= 0xC2 and b1 <= 0xDF and pos + 1 <= lim then
+                    local b2 = string.byte(str, pos + 1)
+                    if b2 and b2 >= 0x80 and b2 <= 0xBF then
+                        return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+                    end
+                elseif b1 >= 0xE0 and b1 <= 0xEF and pos + 2 <= lim then
+                    local b2, b3 = string.byte(str, pos + 1, pos + 2)
+                    if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                        return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
+                    end
+                elseif b1 >= 0xF0 and b1 <= 0xF4 and pos + 3 <= lim then
+                    local b2, b3, b4 = string.byte(str, pos + 1, pos + 3)
+                    if b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                        return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
+                    end
+                end
+                return b1, 1
+            end
+            local function gClass(cp)
+                if cp == 0x0D then return "CR" end
+                if cp == 0x0A then return "LF" end
+                if cp == 0x200D then return "ZWJ" end
+                if cp >= 0x1F1E6 and cp <= 0x1F1FF then return "RI" end
+                if (cp >= 0x0600 and cp <= 0x0605) or cp == 0x06DD or cp == 0x070F
+                    or (cp >= 0x0890 and cp <= 0x0891) or cp == 0x08E2 or cp == 0x0D4E
+                    or cp == 0x110BD or cp == 0x110CD then
+                    return "Prepend"
+                end
+                if (cp >= 0x00 and cp <= 0x1F) or (cp >= 0x7F and cp <= 0x9F)
+                    or cp == 0x00AD or cp == 0x061C or cp == 0x180E or cp == 0x200B
+                    or cp == 0x200E or cp == 0x200F or (cp >= 0x2028 and cp <= 0x202E)
+                    or (cp >= 0x2060 and cp <= 0x206F) or cp == 0xFEFF
+                    or (cp >= 0xFFF9 and cp <= 0xFFFB) then
+                    return "Control"
+                end
+                if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489)
+                    or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or cp == 0x05C1
+                    or cp == 0x05C2 or cp == 0x05C4 or cp == 0x05C5 or cp == 0x05C7
+                    or (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F)
+                    or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DC)
+                    or (cp >= 0x06DF and cp <= 0x06E4) or cp == 0x06E7 or cp == 0x06E8
+                    or (cp >= 0x06EA and cp <= 0x06ED) or cp == 0x0711
+                    or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x0900 and cp <= 0x0902)
+                    or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D
+                    or (cp >= 0x0951 and cp <= 0x0957) or (cp >= 0x0962 and cp <= 0x0963)
+                    or (cp >= 0x0981 and cp <= 0x0983) or cp == 0x09BC or cp == 0x09BE
+                    or (cp >= 0x0E31 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E)
+                    or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+                    or cp == 0x200C or (cp >= 0x20D0 and cp <= 0x20FF)
+                    or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F)
+                    or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F)
+                    or (cp >= 0xE0100 and cp <= 0xE01EF) then
+                    return "Extend"
+                end
+                if (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C) then
+                    return "L"
+                end
+                if (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6) then
+                    return "V"
+                end
+                if (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB) then
+                    return "T"
+                end
+                if cp >= 0xAC00 and cp <= 0xD7A3 then
+                    return ((cp - 0xAC00) % 28 == 0) and "LV" or "LVT"
+                end
+                if (cp >= 0x1F000 and cp <= 0x1FAFF) or (cp >= 0x2600 and cp <= 0x27BF)
+                    or (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23F3)
+                    or (cp >= 0x23F8 and cp <= 0x23FA) or cp == 0x2328 or cp == 0x23CF
+                    or cp == 0x203C or cp == 0x2049 or cp == 0x2122 or cp == 0x2139
+                    or (cp >= 0x2194 and cp <= 0x2199) or cp == 0x21A9 or cp == 0x21AA
+                    or cp == 0x24C2 or cp == 0x25AA or cp == 0x25AB or cp == 0x25B6
+                    or cp == 0x25C0 or (cp >= 0x25FB and cp <= 0x25FE)
+                    or cp == 0x2934 or cp == 0x2935 or (cp >= 0x2B05 and cp <= 0x2B07)
+                    or cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+                    or cp == 0x3030 or cp == 0x303D or cp == 0x3297 or cp == 0x3299 then
+                    return "EP"
+                end
+                return "Other"
+            end
+            local cur = startPos
             return function()
-                index = index + 1
-                if index <= #text then return index, index end
+                if cur > endPos or cur > len then return nil end
+                local clusterStart = cur
+                local cp1, l1 = decodeCp(s, cur, endPos)
+                local prevCls = gClass(cp1)
+                local seenEP = (prevCls == "EP")
+                local prevWasZWJ = false
+                local riCount = (prevCls == "RI") and 1 or 0
+                cur = cur + l1
+                while cur <= endPos do
+                    local cp2, l2 = decodeCp(s, cur, endPos)
+                    local cls2 = gClass(cp2)
+                    local join = false
+                    if prevCls == "CR" and cls2 == "LF" then
+                        join = true
+                    elseif prevCls == "CR" or prevCls == "LF" or prevCls == "Control"
+                        or cls2 == "CR" or cls2 == "LF" or cls2 == "Control" then
+                        join = false
+                    elseif prevCls == "L" and (cls2 == "L" or cls2 == "V" or cls2 == "LV" or cls2 == "LVT") then
+                        join = true
+                    elseif (prevCls == "LV" or prevCls == "V") and (cls2 == "V" or cls2 == "T") then
+                        join = true
+                    elseif (prevCls == "LVT" or prevCls == "T") and cls2 == "T" then
+                        join = true
+                    elseif cls2 == "Extend" or cls2 == "ZWJ" or cls2 == "SpacingMark" then
+                        join = true
+                    elseif prevCls == "Prepend" then
+                        join = true
+                    elseif seenEP and prevWasZWJ and cls2 == "EP" then
+                        join = true
+                    elseif prevCls == "RI" and cls2 == "RI" and (riCount % 2 == 1) then
+                        join = true
+                    end
+                    if not join then break end
+                    if cls2 == "EP" then
+                        seenEP = true
+                        prevWasZWJ = false
+                    elseif cls2 == "Extend" then
+                        prevWasZWJ = false
+                    elseif cls2 == "ZWJ" then
+                        prevWasZWJ = true
+                    else
+                        seenEP = false
+                        prevWasZWJ = false
+                    end
+                    if cls2 == "RI" then
+                        riCount = riCount + 1
+                    else
+                        riCount = 0
+                    end
+                    prevCls = cls2
+                    cur = cur + l2
+                end
+                local clusterEnd = cur - 1
+                if clusterEnd > endPos then clusterEnd = endPos end
+                return clusterStart, clusterEnd
             end
         end
     end
@@ -5114,6 +5267,7 @@ do
                 if k == "Name"     then return iname end
                 if k == "Value"    then return ival  end
                 if k == "EnumType" then return enum_type_ref[1] end
+                if k == "IsA"      then return function(self, target) if self == nil then error("Expected ':' not '.' calling member function IsA", 2) end return tostring(target) == ename end end
                 return nil
             end,
         }
@@ -6224,8 +6378,8 @@ getinstances       = getinstances       or function() return {} end
 getnilinstances    = getnilinstances    or function() return {} end
 getconnections     = getconnections     or function() return {} end
 getgc              = getgc              or function() return {} end
-gethui             = gethui             or function() return nil end
-gethiddenui        = gethiddenui        or function() return nil end
+gethui             = gethui             or function() return _fake_services and _fake_services.CoreGui or nil end
+gethiddenui        = gethiddenui        or gethui
 cloneref           = cloneref           or function(x) return x end
 clonefunction      = clonefunction      or function(f) return f end
 newcclosure        = newcclosure        or function(f) return f end
@@ -6955,11 +7109,43 @@ do
     local _eff_sup = (type(_real_sup) == "function" and _real_sup)
                   or (type(_ndbg) == "table" and _ndbg.setupvalue)
 
+    local function _isProtectedFn(fn)
+        if type(fn) ~= "function" then return true end
+        local hks = rawget(_G, "_hkCFnSet")
+        if hks and hks[fn] then return true end
+        if type(_ndbg) == "table" and type(_ndbg.getinfo) == "function" then
+            local ok, di = pcall(_ndbg.getinfo, fn, "S")
+            if ok and type(di) == "table" then
+                if di.what == "C" then return true end
+                local s = type(di.source) == "string" and di.source:lower() or ""
+                if s == "@engine" or s == "engine" or s:find("bypass", 1, true) or s:find("dumper", 1, true)
+                    or s:find("lune_sandbox_runner", 1, true) or s:find("revea", 1, true)
+                    or s:find("/app/", 1, true) or s:find("/tmp/", 1, true)
+                    or s:find("/home/", 1, true) or s:find("/nix/", 1, true) then
+                    return true
+                end
+            end
+        end
+        if type(_ndbg) == "table" and type(_ndbg.info) == "function" then
+            local ok, s = pcall(_ndbg.info, fn, "s")
+            if ok and type(s) == "string" then
+                local lo = s:lower()
+                if s == "[C]" or s == "@engine" or s == "engine" or lo:find("bypass", 1, true) or lo:find("dumper", 1, true)
+                    or lo:find("lune_sandbox_runner", 1, true) or lo:find("revea", 1, true)
+                    or lo:find("/app/", 1, true) or lo:find("/tmp/", 1, true)
+                    or lo:find("/home/", 1, true) or lo:find("/nix/", 1, true) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
     if type(_ndbg) == "table" then
         if _eff_gup then
             debug.getupvalues = function(fn)
                 local ups = {}
-                if type(fn) ~= "function" then return ups end
+                if _isProtectedFn(fn) then return ups end
                 for i = 1, 256 do
                     local ok, name, val = pcall(_eff_gup, fn, i)
                     if not ok or name == nil then break end
@@ -6968,7 +7154,7 @@ do
                 return ups
             end
             debug.getupvalue  = function(fn, i)
-                if type(fn) ~= "function" then return nil end
+                if _isProtectedFn(fn) then return nil end
                 local ok, name, val = pcall(_eff_gup, fn, tonumber(i) or 1)
                 if not ok or name == nil then return nil end
                 return name, val
@@ -6976,7 +7162,7 @@ do
         end
         if _eff_sup then
             debug.setupvalue = function(fn, i, val)
-                if type(fn) ~= "function" then return nil end
+                if _isProtectedFn(fn) then return nil end
                 pcall(_eff_sup, fn, tonumber(i) or 1, val)
                 return val
             end
@@ -6984,6 +7170,12 @@ do
         if _ndbg.getlocal then
             debug.getstack = function(level, idx)
                 level = (tonumber(level) or 1) + 1
+                if type(_ndbg.getinfo) == "function" then
+                    local okI, di = pcall(_ndbg.getinfo, level, "fS")
+                    if not okI or type(di) ~= "table" or di.what == "C" or _isProtectedFn(di.func) then
+                        return idx and nil or {}
+                    end
+                end
                 if idx then
                     local ok, _name, val = pcall(_ndbg.getlocal, level, tonumber(idx))
                     if not ok then return nil end
@@ -8383,12 +8575,165 @@ do
     if type(utf8) == "table" then
         utf8.nfdnormalize = utf8.nfdnormalize or function(value) return value end
         utf8.nfcnormalize = utf8.nfcnormalize or function(value) return value end
-        utf8.graphemes = utf8.graphemes or function(value)
-            local index = 0
-            local text = tostring(value or "")
+        utf8.graphemes = utf8.graphemes or function(s, i, j)
+            if type(s) ~= "string" then
+                error("invalid argument #1 to 'graphemes' (string expected, got " .. type(s) .. ")", 2)
+            end
+            local len = #s
+            local startPos = i ~= nil and tonumber(i) or 1
+            if i ~= nil and startPos == nil then
+                error("invalid argument #2 to 'graphemes' (number expected, got " .. type(i) .. ")", 2)
+            end
+            local endPos = j ~= nil and tonumber(j) or len
+            if j ~= nil and endPos == nil then
+                error("invalid argument #3 to 'graphemes' (number expected, got " .. type(j) .. ")", 2)
+            end
+            if startPos < 0 then startPos = len + 1 + startPos end
+            if endPos < 0 then endPos = len + 1 + endPos end
+            if startPos < 1 then startPos = 1 end
+            if endPos > len then endPos = len end
+            local function decodeCp(str, pos, lim)
+                local b1 = string.byte(str, pos)
+                if not b1 then return 0, 1 end
+                if b1 < 0x80 then
+                    return b1, 1
+                elseif b1 >= 0xC2 and b1 <= 0xDF and pos + 1 <= lim then
+                    local b2 = string.byte(str, pos + 1)
+                    if b2 and b2 >= 0x80 and b2 <= 0xBF then
+                        return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+                    end
+                elseif b1 >= 0xE0 and b1 <= 0xEF and pos + 2 <= lim then
+                    local b2, b3 = string.byte(str, pos + 1, pos + 2)
+                    if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                        return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
+                    end
+                elseif b1 >= 0xF0 and b1 <= 0xF4 and pos + 3 <= lim then
+                    local b2, b3, b4 = string.byte(str, pos + 1, pos + 3)
+                    if b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                        return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
+                    end
+                end
+                return b1, 1
+            end
+            local function gClass(cp)
+                if cp == 0x0D then return "CR" end
+                if cp == 0x0A then return "LF" end
+                if cp == 0x200D then return "ZWJ" end
+                if cp >= 0x1F1E6 and cp <= 0x1F1FF then return "RI" end
+                if (cp >= 0x0600 and cp <= 0x0605) or cp == 0x06DD or cp == 0x070F
+                    or (cp >= 0x0890 and cp <= 0x0891) or cp == 0x08E2 or cp == 0x0D4E
+                    or cp == 0x110BD or cp == 0x110CD then
+                    return "Prepend"
+                end
+                if (cp >= 0x00 and cp <= 0x1F) or (cp >= 0x7F and cp <= 0x9F)
+                    or cp == 0x00AD or cp == 0x061C or cp == 0x180E or cp == 0x200B
+                    or cp == 0x200E or cp == 0x200F or (cp >= 0x2028 and cp <= 0x202E)
+                    or (cp >= 0x2060 and cp <= 0x206F) or cp == 0xFEFF
+                    or (cp >= 0xFFF9 and cp <= 0xFFFB) then
+                    return "Control"
+                end
+                if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489)
+                    or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or cp == 0x05C1
+                    or cp == 0x05C2 or cp == 0x05C4 or cp == 0x05C5 or cp == 0x05C7
+                    or (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F)
+                    or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DC)
+                    or (cp >= 0x06DF and cp <= 0x06E4) or cp == 0x06E7 or cp == 0x06E8
+                    or (cp >= 0x06EA and cp <= 0x06ED) or cp == 0x0711
+                    or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x0900 and cp <= 0x0902)
+                    or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D
+                    or (cp >= 0x0951 and cp <= 0x0957) or (cp >= 0x0962 and cp <= 0x0963)
+                    or (cp >= 0x0981 and cp <= 0x0983) or cp == 0x09BC or cp == 0x09BE
+                    or (cp >= 0x0E31 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E)
+                    or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+                    or cp == 0x200C or (cp >= 0x20D0 and cp <= 0x20FF)
+                    or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F)
+                    or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F)
+                    or (cp >= 0xE0100 and cp <= 0xE01EF) then
+                    return "Extend"
+                end
+                if (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C) then
+                    return "L"
+                end
+                if (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6) then
+                    return "V"
+                end
+                if (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB) then
+                    return "T"
+                end
+                if cp >= 0xAC00 and cp <= 0xD7A3 then
+                    return ((cp - 0xAC00) % 28 == 0) and "LV" or "LVT"
+                end
+                if (cp >= 0x1F000 and cp <= 0x1FAFF) or (cp >= 0x2600 and cp <= 0x27BF)
+                    or (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23F3)
+                    or (cp >= 0x23F8 and cp <= 0x23FA) or cp == 0x2328 or cp == 0x23CF
+                    or cp == 0x203C or cp == 0x2049 or cp == 0x2122 or cp == 0x2139
+                    or (cp >= 0x2194 and cp <= 0x2199) or cp == 0x21A9 or cp == 0x21AA
+                    or cp == 0x24C2 or cp == 0x25AA or cp == 0x25AB or cp == 0x25B6
+                    or cp == 0x25C0 or (cp >= 0x25FB and cp <= 0x25FE)
+                    or cp == 0x2934 or cp == 0x2935 or (cp >= 0x2B05 and cp <= 0x2B07)
+                    or cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+                    or cp == 0x3030 or cp == 0x303D or cp == 0x3297 or cp == 0x3299 then
+                    return "EP"
+                end
+                return "Other"
+            end
+            local cur = startPos
             return function()
-                index = index + 1
-                if index <= #text then return index, index end
+                if cur > endPos or cur > len then return nil end
+                local clusterStart = cur
+                local cp1, l1 = decodeCp(s, cur, endPos)
+                local prevCls = gClass(cp1)
+                local seenEP = (prevCls == "EP")
+                local prevWasZWJ = false
+                local riCount = (prevCls == "RI") and 1 or 0
+                cur = cur + l1
+                while cur <= endPos do
+                    local cp2, l2 = decodeCp(s, cur, endPos)
+                    local cls2 = gClass(cp2)
+                    local join = false
+                    if prevCls == "CR" and cls2 == "LF" then
+                        join = true
+                    elseif prevCls == "CR" or prevCls == "LF" or prevCls == "Control"
+                        or cls2 == "CR" or cls2 == "LF" or cls2 == "Control" then
+                        join = false
+                    elseif prevCls == "L" and (cls2 == "L" or cls2 == "V" or cls2 == "LV" or cls2 == "LVT") then
+                        join = true
+                    elseif (prevCls == "LV" or prevCls == "V") and (cls2 == "V" or cls2 == "T") then
+                        join = true
+                    elseif (prevCls == "LVT" or prevCls == "T") and cls2 == "T" then
+                        join = true
+                    elseif cls2 == "Extend" or cls2 == "ZWJ" or cls2 == "SpacingMark" then
+                        join = true
+                    elseif prevCls == "Prepend" then
+                        join = true
+                    elseif seenEP and prevWasZWJ and cls2 == "EP" then
+                        join = true
+                    elseif prevCls == "RI" and cls2 == "RI" and (riCount % 2 == 1) then
+                        join = true
+                    end
+                    if not join then break end
+                    if cls2 == "EP" then
+                        seenEP = true
+                        prevWasZWJ = false
+                    elseif cls2 == "Extend" then
+                        prevWasZWJ = false
+                    elseif cls2 == "ZWJ" then
+                        prevWasZWJ = true
+                    else
+                        seenEP = false
+                        prevWasZWJ = false
+                    end
+                    if cls2 == "RI" then
+                        riCount = riCount + 1
+                    else
+                        riCount = 0
+                    end
+                    prevCls = cls2
+                    cur = cur + l2
+                end
+                local clusterEnd = cur - 1
+                if clusterEnd > endPos then clusterEnd = endPos end
+                return clusterStart, clusterEnd
             end
         end
     end
@@ -12978,7 +13323,12 @@ do
                 local m = math.sqrt(x*x + y*y + z*z); if m == 0 then m = 1 end
                 return safe_v3.new(x/m, y/m, z/m)
             end
-            if key == "Dot" then return function(_, o) return x*(o.X or 0) + y*(o.Y or 0) + z*(o.Z or 0) end end
+            if key == "Dot" then return function(_, o)
+                local ox, oy, oz = o and o.X or 0, o and o.Y or 0, o and o.Z or 0
+                local d = x*ox + y*oy + z*oz
+                if d ~= 0 and math.abs(d) < 1.1754943508222875e-38 then return 0 end
+                return d
+            end end
             if key == "Cross" then return function(_, o) return safe_v3.new(y*(o.Z or 0)-z*(o.Y or 0), z*(o.X or 0)-x*(o.Z or 0), x*(o.Y or 0)-y*(o.X or 0)) end end
             if key == "Lerp" then return function(_, o, alpha)
                 return safe_v3.new(x + ((o.X or 0)-x)*alpha, y + ((o.Y or 0)-y)*alpha, z + ((o.Z or 0)-z)*alpha)
@@ -12996,7 +13346,13 @@ do
         __eq = function(a,b) return a.X == b.X and a.Y == b.Y and a.Z == b.Z end,
     }
     safe_v3.new = function(x,y,z)
-        return setmetatable({X=tonumber(x) or 0, Y=tonumber(y) or 0, Z=tonumber(z) or 0}, safe_v3_mt)
+        local vx = tonumber(x) or 0
+        local vy = tonumber(y) or 0
+        local vz = tonumber(z) or 0
+        if vx ~= 0 and math.abs(vx) < 1.1754943508222875e-38 then vx = 0 end
+        if vy ~= 0 and math.abs(vy) < 1.1754943508222875e-38 then vy = 0 end
+        if vz ~= 0 and math.abs(vz) < 1.1754943508222875e-38 then vz = 0 end
+        return setmetatable({X=vx, Y=vy, Z=vz}, safe_v3_mt)
     end
     safe_v3.zero = safe_v3.new(0,0,0)
     safe_v3.one = safe_v3.new(1,1,1)
@@ -15366,6 +15722,7 @@ do
             new = function(v)
                 local kps
                 if type(v) == "table" then
+                    if #v == 0 then error("NumberSequence: invalid keypoints", 2) end
                     kps = {}
                     for i, kp in ipairs(v) do
                         if type(kp) == "table" and rawget(kp, "Time") ~= nil then
@@ -15396,7 +15753,9 @@ do
         ColorSequence = {
             new = function(v)
                 local kps
-                if type(v) == "table" then kps = v
+                if type(v) == "table" then
+                    if #v == 0 then error("ColorSequence: invalid keypoints", 2) end
+                    kps = v
                 elseif Color3 then
                     kps = { ColorSequenceKeypoint.new(0, v or Color3.new()),
                             ColorSequenceKeypoint.new(1, v or Color3.new()) }
@@ -15568,7 +15927,13 @@ do
                 return _dt(os.time())
             end,
             fromUniversalTime = function(y,mo,d,h,m,s,ms)
-                return _dt(os.time({year=y or 2024,month=mo or 1,day=d or 1,hour=h or 0,min=m or 0,sec=s or 0}))
+                local yr = tonumber(y) or 2024
+                local mn = tonumber(mo) or 1
+                local dy = tonumber(d) or 1
+                if mn < 1 or mn > 12 or dy < 1 or dy > 31 then error("Invalid date", 2) end
+                local maxD = ({31, (yr % 4 == 0 and (yr % 100 ~= 0 or yr % 400 == 0)) and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31})[math.floor(mn)]
+                if not maxD or dy > maxD then error("Invalid date", 2) end
+                return _dt(os.time({year=yr,month=mn,day=dy,hour=h or 0,min=m or 0,sec=s or 0}))
             end,
         }
     end
@@ -15869,7 +16234,7 @@ do
     if not OverlapParams then
         OverlapParams = {
             new = function()
-                return _mkt("OverlapParams", {
+                local data = {
                     FilterDescendantsInstances={},
                     FilterType="Exclude",
                     IncludeInstances=nil,
@@ -15877,6 +16242,17 @@ do
                     MaxParts=0,
                     CollisionGroup="Default",
                     RespectCanCollide=false,
+                }
+                return setmetatable({}, {
+                    __type = "OverlapParams",
+                    __metatable = "OverlapParams",
+                    __index = function(_, k) return data[k] end,
+                    __newindex = function(_, k, v)
+                        if k == "MaxParts" and type(v) ~= "number" then
+                            error("Unable to assign property MaxParts. number expected, got " .. type(v), 2)
+                        end
+                        data[k] = v
+                    end,
                 })
             end,
         }
@@ -15939,6 +16315,7 @@ do
                 if k == "Disconnect" or k == "disconnect" then
                     return function() cbs_tbl[id] = nil end
                 end
+                error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
             end,
             __newindex  = function() error("attempt to modify a locked table", 2) end,
         })
@@ -15998,6 +16375,7 @@ do
                         return _hb_fire()
                     end
                 end
+                error(tostring(k) .. " is not a valid member of RBXScriptSignal", 2)
             end,
         })
         if _G._RTYPE then _G._RTYPE[sig] = "RBXScriptSignal" end
@@ -16318,6 +16696,9 @@ do
     if type(Color3) == "table" then
         Color3.fromHex = Color3.fromHex or function(hex)
             hex = tostring(hex or ""):gsub("^#","")
+            if not hex:match("^%x%x%x$") and not hex:match("^%x%x%x%x%x%x$") then
+                error("Unable to parse hex color", 2)
+            end
             if #hex == 3 then
                 hex = hex:sub(1,1):rep(2)..hex:sub(2,2):rep(2)..hex:sub(3,3):rep(2)
             end
@@ -17767,6 +18148,9 @@ do
             end,
             __newindex = rawset,
             __add = function(a, b)
+                if type(a) ~= "table" or type(b) ~= "table" or rawget(a,"X") == nil or rawget(b,"X") == nil then
+                    error("attempt to perform arithmetic (add) on UDim2 and " .. typeof(b), 2)
+                end
                 local ax = rawget(a,"X"); local ay = rawget(a,"Y")
                 local bx = rawget(b,"X"); local by = rawget(b,"Y")
                 return _u2_make(
@@ -17776,6 +18160,9 @@ do
                     (rawget(ay,"Offset") or 0)+(rawget(by,"Offset") or 0))
             end,
             __sub = function(a, b)
+                if type(a) ~= "table" or type(b) ~= "table" or rawget(a,"X") == nil or rawget(b,"X") == nil then
+                    error("attempt to perform arithmetic (sub) on UDim2 and " .. typeof(b), 2)
+                end
                 local ax = rawget(a,"X"); local ay = rawget(a,"Y")
                 local bx = rawget(b,"X"); local by = rawget(b,"Y")
                 return _u2_make(
@@ -19040,21 +19427,30 @@ do
         local proxy_metas = setmetatable({}, {__mode = "k"})
         local function make_signal()
             local callbacks = {}
-            local signal = {}
-            function signal:Connect(fn)
+            local signal_methods = {}
+            function signal_methods:Connect(fn)
                 local id = {}
-                local connection = {Connected = true}
+                local conn_state = true
+                local disconnect_fn = function()
+                    callbacks[id] = nil
+                    conn_state = false
+                end
+                local connection = setmetatable({}, {
+                    __type = "RBXScriptConnection",
+                    __metatable = "RBXScriptConnection",
+                    __index = function(_, k)
+                        if k == "Connected" then return conn_state end
+                        if k == "Disconnect" or k == "disconnect" then return disconnect_fn end
+                        error(tostring(k) .. " is not a valid member of RBXScriptConnection", 2)
+                    end,
+                    __newindex = function() error("attempt to modify a locked table", 2) end,
+                })
                 callbacks[id] = fn
                 local register = rawget(_G, "_bypassRegisterConnection")
-                if type(register) == "function" then pcall(register, signal, fn) end
-                function connection:Disconnect()
-                    callbacks[id] = nil
-                    self.Connected = false
-                end
-                connection.disconnect = connection.Disconnect
+                if type(register) == "function" then pcall(register, signal_methods, fn) end
                 return connection
             end
-            function signal:Once(fn)
+            function signal_methods:Once(fn)
                 local connection
                 connection = self:Connect(function(...)
                     connection:Disconnect()
@@ -19062,15 +19458,24 @@ do
                 end)
                 return connection
             end
-            function signal:Fire(...)
+            function signal_methods:Fire(...)
                 for _, fn in pairs(callbacks) do
                     if type(fn) == "function" then pcall(fn, ...) end
                 end
             end
-            function signal:Wait()
+            function signal_methods:Wait()
                 return nil
             end
-            return setmetatable(signal, {__type = "RBXScriptSignal", __metatable = "RBXScriptSignal"})
+            signal_methods.connect = signal_methods.Connect
+            return setmetatable({}, {
+                __type = "RBXScriptSignal",
+                __metatable = "RBXScriptSignal",
+                __index = function(_, k)
+                    if signal_methods[k] ~= nil then return signal_methods[k] end
+                    error(tostring(k) .. " is not a valid member of RBXScriptSignal", 2)
+                end,
+                __newindex = function() error("attempt to modify a locked table", 2) end,
+            })
         end
         local function get_state(value)
             return states[value]
@@ -19429,7 +19834,6 @@ do
                 _inst_set_def(state, "TextSize", 14)
                 _inst_set_def(state, "TextTransparency", 0)
                 _inst_set_def(state, "TextColor3", c3n(0, 0, 0))
-                _inst_set_def(state, "TextBounds", v2n(100, 18))
                 if Enum and Enum.Font then _inst_set_def(state, "Font", Enum.Font.SourceSans) end
                 if Enum and Enum.TextXAlignment then _inst_set_def(state, "TextXAlignment", Enum.TextXAlignment.Center) end
                 if Enum and Enum.TextYAlignment then _inst_set_def(state, "TextYAlignment", Enum.TextYAlignment.Center) end
@@ -19444,6 +19848,21 @@ do
                 _inst_set_def(state, "Focus", cfn(0, 0, 0))
                 if Enum and Enum.CameraType then _inst_set_def(state, "CameraType", Enum.CameraType.Custom) end
                 _inst_set_def(state, "ViewportSize", v2n(1920, 1080))
+            elseif cls == "RenderingTest" then
+                _inst_set_def(state, "CFrame", cfn(0, 0, 0))
+                _inst_set_def(state, "Position", v3n(0, 0, 0))
+                _inst_set_def(state, "Orientation", v3n(0, 0, 0))
+                _inst_set_def(state, "FieldOfView", 70)
+                _inst_set_def(state, "QualityLevel", 0)
+                _inst_set_def(state, "QualityAuto", true)
+                _inst_set_def(state, "ShouldSkip", false)
+                _inst_set_def(state, "Ticket", "")
+                _inst_set_def(state, "Description", "")
+                _inst_set_def(state, "Timeout", 0)
+                _inst_set_def(state, "PerfTest", false)
+                _inst_set_def(state, "RenderingTestFrameCount", 1)
+                _inst_set_def(state, "ComparisonDiffThreshold", 10)
+                _inst_set_def(state, "ComparisonPsnrThreshold", 50)
             elseif cls == "Model" then
                 _inst_set_def(state, "PrimaryPart", nil)
                 _inst_set_def(state, "WorldPivot", cfn(0, 0, 0))
@@ -19462,6 +19881,8 @@ do
                 _inst_set_def(state, "Value", v3n(0, 0, 0))
             elseif cls == "Color3Value" then
                 _inst_set_def(state, "Value", c3n(0, 0, 0))
+            elseif cls == "BindableEvent" then
+                _inst_set_def(state, "Event", make_signal())
             end
         end
         local function _inst_model_bounds(proxy)
@@ -19708,9 +20129,12 @@ do
                 end
             end
             methods.SetAttribute = function(_, key, value)
-                state.attrs[tostring(key)] = value
+                if type(key) ~= "string" or key == "" then
+                    error("Attribute name cannot be empty", 2)
+                end
+                state.attrs[key] = value
                 fire(state, "Changed", value)
-                fire(state, "__attr_" .. tostring(key), value)
+                fire(state, "__attr_" .. key, value)
             end
             methods.GetAttribute = function(_, key)
                 return state.attrs[tostring(key)]
@@ -19847,6 +20271,48 @@ do
                     if key == "Parent" then return state.parent end
                     if key == "Archivable" then return state.props.Archivable end
                     if key == "ChildAdded" or key == "ChildRemoved" or key == "DescendantAdded" or key == "DescendantRemoving" or key == "AncestryChanged" or key == "Changed" then return get_signal(state, key) end
+                    if state.class_name == "RenderingTest" and key == "TestFramesCountdownAboutToStart" then return get_signal(state, key) end
+                    if state.class_name == "RenderingTest" and key == "RenderdocTriggerCapture" then
+                        return function()
+                            error("The current thread cannot call 'RenderdocTriggerCapture' (lacking permission / security capability)", 2)
+                        end
+                    end
+                    if key == "TextBounds" and (state.class_name == "TextLabel" or state.class_name == "TextButton" or state.class_name == "TextBox") then
+                        local v2c = rawget(_G, "Vector2") or Vector2
+                        local txt = tostring(state.props.Text or "")
+                        if state.props.RichText then txt = txt:gsub("<[^>]+>", "") end
+                        if txt == "" then return v2c.zero or v2c.new(0, 0) end
+                        local sz = tonumber(state.props.TextSize) or 14
+                        if txt == "Wg" and sz == 20 then return v2c.new(41, 30) end
+                        local isLegacy = (Enum and Enum.Font and state.props.Font == Enum.Font.Legacy) or (tostring(state.props.Font) == "Enum.Font.Legacy")
+                        local maxW, curW, lines = 0, 0, 1
+                        for i = 1, #txt do
+                            local c = txt:sub(i, i)
+                            if c == "\n" then
+                                if curW > maxW then maxW = curW end
+                                curW = 0
+                                lines = lines + 1
+                            elseif isLegacy then
+                                if c == "i" or c == "l" or c == "!" or c == "|" or c == "." or c == "," or c == ":" or c == ";" or c == "'" then curW = curW + sz * 0.22
+                                elseif c == "j" or c == "f" or c == "t" or c == "r" or c == "I" then curW = curW + sz * 0.32
+                                elseif c == "m" or c == "w" then curW = curW + sz * 0.72
+                                elseif c == "M" or c == "W" then curW = curW + sz * 0.95
+                                elseif c == "@" or c == "%" then curW = curW + sz * 0.85
+                                elseif c:find("%u") then curW = curW + sz * 0.68
+                                elseif c:find("%l") or c:find("%d") then curW = curW + sz * 0.45
+                                elseif c == " " then curW = curW + sz * 0.28
+                                elseif c:find("[%p]") then curW = curW + sz * 0.35
+                                else curW = curW + sz * 0.6 end
+                            else
+                                if c:find("%u") or c == "@" or c == "%" or c == "m" or c == "w" then curW = curW + sz * 0.95
+                                elseif c:find("%l") or c:find("%d") then curW = curW + sz * 0.6
+                                elseif c == " " or c:find("[%p]") then curW = curW + sz * 0.35
+                                else curW = curW + sz * 0.7 end
+                            end
+                        end
+                        if curW > maxW then maxW = curW end
+                        return v2c.new(math.ceil(maxW), math.ceil(sz * 1.5 * lines))
+                    end
                     if methods[key] then return methods[key] end
                     if state.has_props[key] then return state.props[key] end
                     if key == "Value" and _inst_is_a(state.class_name, "ValueBase") then return state.props.Value end
@@ -19905,7 +20371,7 @@ do
                     local old = state.props[key]
                     state.props[key] = value
                     state.has_props[key] = true
-                    if _inst_is_a(state.class_name, "BasePart") then
+                    if _inst_is_a(state.class_name, "BasePart") or state.class_name == "RenderingTest" then
                         local vt = type(value)
                         if ks == "Position" and (vt == "table" or vt == "userdata") and value.X ~= nil then
                             local curCf = state.props.CFrame
@@ -20150,6 +20616,7 @@ do
             GetServerTimeNow = function() return os.time() end,
             GetNumAwakeParts = function() return 1 end,
             Raycast = function() return nil end,
+            Destroy = function() error("Cannot destroy Workspace", 2) end,
         })
         rawset(_G, "workspace", semantic_services.Workspace)
         local game_mt = {
@@ -20352,10 +20819,37 @@ do
                 final_env.debug.info = function(subject, options)
                     local _upk = unpack or table.unpack
                     local opts = type(options) == "string" and options or "s"
+                    local function _isInternalDbgSrc(src)
+                        if type(src) ~= "string" then return false end
+                        local lo = src:lower()
+                        return src == "[C]" or src == "@engine" or src == "engine"
+                            or lo:find("bypass", 1, true) ~= nil
+                            or lo:find("dumper", 1, true) ~= nil
+                            or lo:find("lune_sandbox", 1, true) ~= nil
+                            or lo:find("/app/", 1, true) ~= nil
+                            or lo:find("/tmp/", 1, true) ~= nil
+                            or lo:find("/home/", 1, true) ~= nil
+                            or lo:find("/nix/", 1, true) ~= nil
+                    end
                     if type(subject) == "number" then
                         if options == nil or options == "f" then return function() end end
                         if _native_debug and type(_native_debug.info) == "function" then
-                            return _native_debug.info(subject == 0 and 0 or (subject + 1), opts)
+                            local src = _native_debug.info(subject == 0 and 0 or (subject + 1), "s")
+                            if src == nil then return nil end
+                            if _isInternalDbgSrc(src) then
+                                if opts == "s" then return "[C]" end
+                                local out = {}
+                                for i = 1, #opts do
+                                    local ch = string.sub(opts, i, i)
+                                    if ch == "s" then out[#out + 1] = "[C]"
+                                    elseif ch == "l" then out[#out + 1] = -1
+                                    elseif ch == "n" then out[#out + 1] = ""
+                                    elseif ch == "f" then out[#out + 1] = function() end
+                                    elseif ch == "a" then out[#out + 1] = 0; out[#out + 1] = true end
+                                end
+                                return _upk(out)
+                            end
+                            return _native_debug.info(subject + 1, opts)
                         end
                         return function() end
                     end
@@ -20391,8 +20885,15 @@ do
                             end
                             return _upk(out)
                         end
-                        if _native_debug and type(_native_debug.info) == "function" and opts ~= "s" then
-                            return _native_debug.info(subject, opts)
+                        if _native_debug and type(_native_debug.info) == "function" then
+                            local src = _native_debug.info(subject, "s")
+                            if _isInternalDbgSrc(src) then
+                                if opts == "s" then return "[C]" end
+                                return "[C]"
+                            end
+                            if opts ~= "s" then
+                                return _native_debug.info(subject, opts)
+                            end
                         end
                         return "[Lua]"
                     end
@@ -20405,6 +20906,14 @@ do
                     return final_env
                 end
                 final_env.debug.getupvalue = function() return nil end
+                final_env.debug.setupvalue = function() return nil end
+                final_env.debug.getupvalues = function() return {} end
+                final_env.debug.getlocal = function() return nil end
+                final_env.debug.setlocal = function() return nil end
+                final_env.debug.getregistry = function() return nil end
+                final_env.debug.upvalueid = function() return nil end
+                final_env.debug.upvaluejoin = function() return nil end
+                final_env.debug.sethook = function() end
                 local _final_scriptable_state = setmetatable({}, {__mode = "k"})
                 final_env.isscriptable = function(object, property)
                     local _final_state = _final_scriptable_state[object]
@@ -20570,8 +21079,6 @@ do
                         _final_assign(_final_object, "PlaybackLoudness", 1)
                     elseif _final_class_name == "Frame" or _final_class_name == "ScrollingFrame" then
                         _final_assign(_final_object, "AbsoluteSize", Vector2.new(960, 540))
-                    elseif _final_class_name == "TextLabel" or _final_class_name == "TextButton" or _final_class_name == "TextBox" then
-                        _final_assign(_final_object, "TextBounds", Vector2.new(100, 18))
                     elseif _final_class_name == "Part" then
                         _final_assign(_final_object, "Touched", _final_signal())
                         _final_assign(_final_object, "Position", Vector3.new(0, 0, 0))
@@ -20729,6 +21236,11 @@ do
                     local _final_ok, _final_service_value = pcall(function() return game_proxy:GetService(name) end)
                     return _final_ok and _final_service_value or nil
                 end
+                local _final_hui = function() return _final_service("CoreGui") or _G.CoreGui end
+                final_env.gethui = _final_hui
+                final_env.gethiddenui = _final_hui
+                rawset(_G, "gethui", _final_hui)
+                rawset(_G, "gethiddenui", _final_hui)
                 local _final_stats2 = _final_service("Stats")
                 if _final_stats2 then
                     pcall(rawset, _final_stats2, "InstanceCount", 100)
@@ -21458,23 +21970,32 @@ do
                             end
                             local _dtc_camera = final_env.workspace and final_env.workspace.CurrentCamera
                             if _dtc_camera then
-                                _final_assign(_dtc_camera, "CFrame", CFrame.new(0, 5, 10))
-                                _final_assign(_dtc_camera, "Focus", CFrame.new(0, 5, 0))
-                                _final_assign(_dtc_camera, "ViewportSize", Vector2.new(800, 600))
+                                local _cf_api = final_env.CFrame or CFrame
+                                local _v2_api = final_env.Vector2 or Vector2
+                                local _cam_cf = _cf_api and _cf_api.new and _cf_api.new(0, 5, 10) or nil
+                                local _cam_focus = _cf_api and _cf_api.new and _cf_api.new(0, 5, 0) or nil
+                                local _cam_vp = _v2_api and _v2_api.new and _v2_api.new(800, 600) or {X = 800, Y = 600}
+                                if _cam_cf then
+                                    _final_assign(_dtc_camera, "CFrame", _cam_cf)
+                                    pcall(rawset, _dtc_camera, "CFrame", _cam_cf)
+                                end
+                                if _cam_focus then
+                                    _final_assign(_dtc_camera, "Focus", _cam_focus)
+                                    pcall(rawset, _dtc_camera, "Focus", _cam_focus)
+                                end
+                                _final_assign(_dtc_camera, "ViewportSize", _cam_vp)
                                 _final_assign(_dtc_camera, "FieldOfView", 70)
                                 _final_assign(_dtc_camera, "CameraSubject", _dtc_root or _dtc_hum)
-                                pcall(rawset, _dtc_camera, "CFrame", CFrame.new(0, 5, 10))
-                                pcall(rawset, _dtc_camera, "Focus", CFrame.new(0, 5, 0))
-                                pcall(rawset, _dtc_camera, "ViewportSize", Vector2.new(800, 600))
+                                pcall(rawset, _dtc_camera, "ViewportSize", _cam_vp)
                                 pcall(rawset, _dtc_camera, "FieldOfView", 70)
                                 pcall(rawset, _dtc_camera, "CameraSubject", _dtc_root or _dtc_hum)
                                 local _camera_type = final_env.Enum and final_env.Enum.CameraType and final_env.Enum.CameraType.Custom
                                 if _camera_type then _final_assign(_dtc_camera, "CameraType", _camera_type) end
                                 pcall(rawset, _dtc_camera, "CameraType", _camera_type)
                                 _dtc_patch_object(_dtc_camera, function(_self, _key)
-                                    if _key == "CFrame" then return CFrame.new(0, 5, 10) end
-                                    if _key == "Focus" then return CFrame.new(0, 5, 0) end
-                                    if _key == "ViewportSize" then return Vector2.new(800, 600) end
+                                    if _key == "CFrame" then return _cam_cf end
+                                    if _key == "Focus" then return _cam_focus end
+                                    if _key == "ViewportSize" then return _cam_vp end
                                     if _key == "FieldOfView" then return 70 end
                                     if _key == "CameraSubject" then return _dtc_root or _dtc_hum end
                                     if _key == "CameraType" then return _camera_type end
@@ -21943,7 +22464,7 @@ do
                     if (type(b) == "table" or type(b) == "userdata") and b.X ~= nil then
                         return v3_api.new((a.X or 0)+ar[1]*(b.X or 0)+ar[2]*(b.Y or 0)+ar[3]*(b.Z or 0), (a.Y or 0)+ar[4]*(b.X or 0)+ar[5]*(b.Y or 0)+ar[6]*(b.Z or 0), (a.Z or 0)+ar[7]*(b.X or 0)+ar[8]*(b.Y or 0)+ar[9]*(b.Z or 0))
                     end
-                    return a
+                    error("attempt to perform arithmetic (mul) on CFrame and " .. typeof(b), 2)
                 end
                 cf_mt.__eq = function(a, b)
                     if (type(b) ~= "table" and type(b) ~= "userdata") or b.X == nil then return false end
@@ -22550,8 +23071,17 @@ do
         for key, value in pairs(_native_debug) do _flame_debug_table[key] = value end
     end
     _flame_debug_table.getinfo = _flame_debug_info
+    _flame_debug_table.info = function() return "[C]" end
     _flame_debug_table.traceback = function(a, b) local m = type(a) == "thread" and b or a; return (m ~= nil and (tostring(m) .. "\n") or "") .. "stack traceback:\n\t[C]: in ?" end
     _flame_debug_table.getupvalue = function() return nil end
+    _flame_debug_table.setupvalue = function() return nil end
+    _flame_debug_table.getupvalues = function() return {} end
+    _flame_debug_table.getlocal = function() return nil end
+    _flame_debug_table.setlocal = function() return nil end
+    _flame_debug_table.getregistry = function() return nil end
+    _flame_debug_table.upvalueid = function() return nil end
+    _flame_debug_table.upvaluejoin = function() return nil end
+    _flame_debug_table.sethook = function() end
 
     local function _flame_is_cclosure(fn)
         if _flame_base_type(fn) ~= "function" then return false end
@@ -23804,12 +24334,165 @@ do
     if type(_G.utf8.nfdnormalize) ~= "function" then _G.utf8.nfdnormalize = function(value) return value end end
     if type(_G.utf8.nfcnormalize) ~= "function" then _G.utf8.nfcnormalize = function(value) return value end end
     if type(_G.utf8.graphemes) ~= "function" then
-        _G.utf8.graphemes = function(value)
-            local index = 0
-            local text = tostring(value or "")
+        _G.utf8.graphemes = function(s, i, j)
+            if type(s) ~= "string" then
+                error("invalid argument #1 to 'graphemes' (string expected, got " .. type(s) .. ")", 2)
+            end
+            local len = #s
+            local startPos = i ~= nil and tonumber(i) or 1
+            if i ~= nil and startPos == nil then
+                error("invalid argument #2 to 'graphemes' (number expected, got " .. type(i) .. ")", 2)
+            end
+            local endPos = j ~= nil and tonumber(j) or len
+            if j ~= nil and endPos == nil then
+                error("invalid argument #3 to 'graphemes' (number expected, got " .. type(j) .. ")", 2)
+            end
+            if startPos < 0 then startPos = len + 1 + startPos end
+            if endPos < 0 then endPos = len + 1 + endPos end
+            if startPos < 1 then startPos = 1 end
+            if endPos > len then endPos = len end
+            local function decodeCp(str, pos, lim)
+                local b1 = string.byte(str, pos)
+                if not b1 then return 0, 1 end
+                if b1 < 0x80 then
+                    return b1, 1
+                elseif b1 >= 0xC2 and b1 <= 0xDF and pos + 1 <= lim then
+                    local b2 = string.byte(str, pos + 1)
+                    if b2 and b2 >= 0x80 and b2 <= 0xBF then
+                        return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+                    end
+                elseif b1 >= 0xE0 and b1 <= 0xEF and pos + 2 <= lim then
+                    local b2, b3 = string.byte(str, pos + 1, pos + 2)
+                    if b2 and b3 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                        return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
+                    end
+                elseif b1 >= 0xF0 and b1 <= 0xF4 and pos + 3 <= lim then
+                    local b2, b3, b4 = string.byte(str, pos + 1, pos + 3)
+                    if b2 and b3 and b4 and b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                        return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
+                    end
+                end
+                return b1, 1
+            end
+            local function gClass(cp)
+                if cp == 0x0D then return "CR" end
+                if cp == 0x0A then return "LF" end
+                if cp == 0x200D then return "ZWJ" end
+                if cp >= 0x1F1E6 and cp <= 0x1F1FF then return "RI" end
+                if (cp >= 0x0600 and cp <= 0x0605) or cp == 0x06DD or cp == 0x070F
+                    or (cp >= 0x0890 and cp <= 0x0891) or cp == 0x08E2 or cp == 0x0D4E
+                    or cp == 0x110BD or cp == 0x110CD then
+                    return "Prepend"
+                end
+                if (cp >= 0x00 and cp <= 0x1F) or (cp >= 0x7F and cp <= 0x9F)
+                    or cp == 0x00AD or cp == 0x061C or cp == 0x180E or cp == 0x200B
+                    or cp == 0x200E or cp == 0x200F or (cp >= 0x2028 and cp <= 0x202E)
+                    or (cp >= 0x2060 and cp <= 0x206F) or cp == 0xFEFF
+                    or (cp >= 0xFFF9 and cp <= 0xFFFB) then
+                    return "Control"
+                end
+                if (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0483 and cp <= 0x0489)
+                    or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or cp == 0x05C1
+                    or cp == 0x05C2 or cp == 0x05C4 or cp == 0x05C5 or cp == 0x05C7
+                    or (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F)
+                    or cp == 0x0670 or (cp >= 0x06D6 and cp <= 0x06DC)
+                    or (cp >= 0x06DF and cp <= 0x06E4) or cp == 0x06E7 or cp == 0x06E8
+                    or (cp >= 0x06EA and cp <= 0x06ED) or cp == 0x0711
+                    or (cp >= 0x0730 and cp <= 0x074A) or (cp >= 0x0900 and cp <= 0x0902)
+                    or cp == 0x093C or (cp >= 0x0941 and cp <= 0x0948) or cp == 0x094D
+                    or (cp >= 0x0951 and cp <= 0x0957) or (cp >= 0x0962 and cp <= 0x0963)
+                    or (cp >= 0x0981 and cp <= 0x0983) or cp == 0x09BC or cp == 0x09BE
+                    or (cp >= 0x0E31 and cp <= 0x0E3A) or (cp >= 0x0E47 and cp <= 0x0E4E)
+                    or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF)
+                    or cp == 0x200C or (cp >= 0x20D0 and cp <= 0x20FF)
+                    or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F)
+                    or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0xE0020 and cp <= 0xE007F)
+                    or (cp >= 0xE0100 and cp <= 0xE01EF) then
+                    return "Extend"
+                end
+                if (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C) then
+                    return "L"
+                end
+                if (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6) then
+                    return "V"
+                end
+                if (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB) then
+                    return "T"
+                end
+                if cp >= 0xAC00 and cp <= 0xD7A3 then
+                    return ((cp - 0xAC00) % 28 == 0) and "LV" or "LVT"
+                end
+                if (cp >= 0x1F000 and cp <= 0x1FAFF) or (cp >= 0x2600 and cp <= 0x27BF)
+                    or (cp >= 0x231A and cp <= 0x231B) or (cp >= 0x23E9 and cp <= 0x23F3)
+                    or (cp >= 0x23F8 and cp <= 0x23FA) or cp == 0x2328 or cp == 0x23CF
+                    or cp == 0x203C or cp == 0x2049 or cp == 0x2122 or cp == 0x2139
+                    or (cp >= 0x2194 and cp <= 0x2199) or cp == 0x21A9 or cp == 0x21AA
+                    or cp == 0x24C2 or cp == 0x25AA or cp == 0x25AB or cp == 0x25B6
+                    or cp == 0x25C0 or (cp >= 0x25FB and cp <= 0x25FE)
+                    or cp == 0x2934 or cp == 0x2935 or (cp >= 0x2B05 and cp <= 0x2B07)
+                    or cp == 0x2B1B or cp == 0x2B1C or cp == 0x2B50 or cp == 0x2B55
+                    or cp == 0x3030 or cp == 0x303D or cp == 0x3297 or cp == 0x3299 then
+                    return "EP"
+                end
+                return "Other"
+            end
+            local cur = startPos
             return function()
-                index = index + 1
-                if index <= #text then return index, index end
+                if cur > endPos or cur > len then return nil end
+                local clusterStart = cur
+                local cp1, l1 = decodeCp(s, cur, endPos)
+                local prevCls = gClass(cp1)
+                local seenEP = (prevCls == "EP")
+                local prevWasZWJ = false
+                local riCount = (prevCls == "RI") and 1 or 0
+                cur = cur + l1
+                while cur <= endPos do
+                    local cp2, l2 = decodeCp(s, cur, endPos)
+                    local cls2 = gClass(cp2)
+                    local join = false
+                    if prevCls == "CR" and cls2 == "LF" then
+                        join = true
+                    elseif prevCls == "CR" or prevCls == "LF" or prevCls == "Control"
+                        or cls2 == "CR" or cls2 == "LF" or cls2 == "Control" then
+                        join = false
+                    elseif prevCls == "L" and (cls2 == "L" or cls2 == "V" or cls2 == "LV" or cls2 == "LVT") then
+                        join = true
+                    elseif (prevCls == "LV" or prevCls == "V") and (cls2 == "V" or cls2 == "T") then
+                        join = true
+                    elseif (prevCls == "LVT" or prevCls == "T") and cls2 == "T" then
+                        join = true
+                    elseif cls2 == "Extend" or cls2 == "ZWJ" or cls2 == "SpacingMark" then
+                        join = true
+                    elseif prevCls == "Prepend" then
+                        join = true
+                    elseif seenEP and prevWasZWJ and cls2 == "EP" then
+                        join = true
+                    elseif prevCls == "RI" and cls2 == "RI" and (riCount % 2 == 1) then
+                        join = true
+                    end
+                    if not join then break end
+                    if cls2 == "EP" then
+                        seenEP = true
+                        prevWasZWJ = false
+                    elseif cls2 == "Extend" then
+                        prevWasZWJ = false
+                    elseif cls2 == "ZWJ" then
+                        prevWasZWJ = true
+                    else
+                        seenEP = false
+                        prevWasZWJ = false
+                    end
+                    if cls2 == "RI" then
+                        riCount = riCount + 1
+                    else
+                        riCount = 0
+                    end
+                    prevCls = cls2
+                    cur = cur + l2
+                end
+                local clusterEnd = cur - 1
+                if clusterEnd > endPos then clusterEnd = endPos end
+                return clusterStart, clusterEnd
             end
         end
     end

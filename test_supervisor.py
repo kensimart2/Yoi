@@ -131,6 +131,23 @@ class SupervisorControlTest(unittest.TestCase):
         )
         self.assertEqual((tok3, src3), ("", "none"))
 
+    def test_bot_control_state_persistence(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / ".bot_control_state.json"
+            self.assertTrue(supervisor_main.load_control_state(state_file))
+
+            sup1 = supervisor_main.BotSupervisor(keep_alive, state_path=state_file)
+            sup1.toggle(False)
+            self.assertFalse(supervisor_main.load_control_state(state_file))
+
+            sup2 = supervisor_main.BotSupervisor(keep_alive, state_path=state_file)
+            self.assertFalse(sup2._desired_enabled)
+
+            sup2.toggle(True)
+            self.assertTrue(supervisor_main.load_control_state(state_file))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import datetime as _dt
+import html
 import http.server
 import json
 import logging
@@ -26,8 +27,8 @@ HEALTH_FAIL = b"FAIL"
 
 _start_time = time.time()
 _state_lock = threading.Lock()
-_server: http.server.ThreadingHTTPServer | None = None
-_server_thread: threading.Thread | None = None
+_servers: list[http.server.ThreadingHTTPServer] = []
+_server_threads: list[threading.Thread] = []
 _bot_alive = threading.Event()
 _stop_event = threading.Event()
 
@@ -266,14 +267,14 @@ th{color:#ff9900;background:#1a1a1a}
 def _status_page() -> bytes:
     data = _status_payload()
     rows = "".join(
-        f"<tr><th>{key}</th><td class='{value if key == 'status' else ''}'>{value}</td></tr>"
+        f"<tr><th>{html.escape(str(key))}</th><td class='{html.escape(str(value)) if key == 'status' else ''}'>{html.escape(str(value))}</td></tr>"
         for key, value in data.items()
         if key != "logs"
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>{BANNER}</title>{_PAGE_STYLE}</head><body>"
-        f"<h1>{BANNER}</h1><table>{rows}</table>"
+        f"<title>{html.escape(BANNER)}</title>{_PAGE_STYLE}</head><body>"
+        f"<h1>{html.escape(BANNER)}</h1><table>{rows}</table>"
         "</body></html>"
     ).encode("utf-8")
 
@@ -307,12 +308,12 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
-    def _send(self, status: int, content_type: str, body: bytes) -> None:
+    def _send(self, status: int, content_type: str, body: bytes, cache_control: str = "no-store") -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -320,7 +321,7 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, indent=2).encode("utf-8")
-        self._send(status, "application/json; charset=utf-8", body)
+        self._send(status, "application/json; charset=utf-8", body, "no-store")
 
     def _read_json_body(self) -> dict[str, Any]:
         length_hdr = self.headers.get("Content-Length", "0")
@@ -343,13 +344,16 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path in {"/ping", "/health", "/heartbeat", "/status"}:
             self._send(200, "text/plain; charset=utf-8", HEALTH_PASS if _bot_alive.is_set() else HEALTH_FAIL)
+        elif path == "/healthz":
+            self._send(200, "text/plain; charset=utf-8", HEALTH_PASS if _bot_alive.is_set() else b"STANDBY")
         elif path in {"/json", "/api", "/api/status"}:
             self._send_json(200, _status_payload())
         else:
             asset = _resolve_static_asset(path)
             if asset is not None:
                 body, ctype = asset
-                self._send(200, ctype, body)
+                cache_hdr = "public, max-age=31536000, immutable" if path.startswith("/assets/") else "no-store"
+                self._send(200, ctype, body, cache_hdr)
             elif path != "/" and "." in Path(path).name:
                 self._send(404, "text/plain; charset=utf-8", b"Not Found")
             else:
@@ -397,33 +401,72 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._send(200, "text/plain; charset=utf-8", b"")
 
+    def do_OPTIONS(self) -> None:
+        try:
+            self.send_response(204)
+            self.send_header("Allow", "GET, POST, HEAD, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
 
 class _HealthServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
 
-def _serve() -> None:
-    global _server
+def _target_ports() -> list[int]:
+    ports: list[int] = []
+    for raw in (str(SERVER_PORT), os.environ.get("PORT", ""), os.environ.get("KEEP_ALIVE_EXTRA_PORT", "")):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            port = int(raw)
+        except ValueError:
+            continue
+        if 1 <= port <= 65535 and port not in ports:
+            ports.append(port)
+    if 3000 not in ports:
+        ports.insert(0, 3000)
+    return ports
+
+
+def _serve(port: int, required: bool) -> None:
+    srv: http.server.ThreadingHTTPServer | None = None
     try:
-        _server = _HealthServer(("0.0.0.0", SERVER_PORT), _HealthHandler)
-        log.info("Health server listening on :%s", SERVER_PORT)
-        _server.serve_forever(poll_interval=0.5)
+        srv = _HealthServer(("0.0.0.0", port), _HealthHandler)
+        with _state_lock:
+            _servers.append(srv)
+        log.info("Health server listening on :%s", port)
+        srv.serve_forever(poll_interval=0.5)
     except OSError:
-        log.exception("Could not bind health server on :%s", SERVER_PORT)
+        if required:
+            log.exception("Could not bind health server on :%s", port)
     finally:
-        if _server is not None:
-            _server.server_close()
-            _server = None
+        if srv is not None:
+            with _state_lock:
+                if srv in _servers:
+                    _servers.remove(srv)
+            srv.server_close()
 
 
 def keep_alive() -> None:
-    global _server_thread
-    if _server_thread and _server_thread.is_alive():
+    if any(t.is_alive() for t in _server_threads):
         return
     _stop_event.clear()
-    _server_thread = threading.Thread(target=_serve, name="health-server", daemon=True)
-    _server_thread.start()
+    _server_threads.clear()
+    ports = _target_ports()
+    for idx, port in enumerate(ports):
+        thread = threading.Thread(
+            target=_serve,
+            args=(port, idx == 0),
+            name=f"health-server-{port}",
+            daemon=True,
+        )
+        _server_threads.append(thread)
+        thread.start()
     log.info("Health monitoring enabled")
 
 
@@ -436,10 +479,20 @@ def set_bot_alive(alive: bool) -> None:
 
 def stop_all() -> None:
     _stop_event.set()
-    if _server is not None:
-        _server.shutdown()
-    if _server_thread and _server_thread.is_alive():
-        _server_thread.join(timeout=3)
+    with _state_lock:
+        active_servers = list(_servers)
+        active_threads = list(_server_threads)
+    for srv in active_servers:
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+    for thread in active_threads:
+        if thread.is_alive():
+            thread.join(timeout=3)
+    with _state_lock:
+        _servers.clear()
+        _server_threads.clear()
 
 
 if __name__ == "__main__":

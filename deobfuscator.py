@@ -54,16 +54,45 @@ local _orig_error = error
 local _orig_next = next
 local _orig_select = select
 local _orig_unpack = unpack
+local _orig_dbg_getinfo = debug and debug.getinfo
+local _orig_dbg_getupvalue = debug and debug.getupvalue
+
+io = nil
+dofile = nil
+loadfile = nil
+require = nil
+package = nil
+if os then
+    os = {
+        clock = os.clock,
+        time = os.time,
+        date = os.date,
+        difftime = os.difftime,
+    }
+end
+if debug then
+    debug = {
+        traceback = function(a, b)
+            local m = _orig_type(a) == "thread" and b or a
+            return (m ~= nil and (_orig_tostring(m) .. "\n") or "") .. "stack traceback:\n\t[C]: in ?"
+        end,
+        getinfo = function()
+            return { what = "C", source = "=[C]", short_src = "[C]", nups = 0 }
+        end,
+    }
+end
 
 local getfenv = getfenv or function(n)
-    local f = debug.getinfo((n or 1) + 1, "f").func
+    local f = _orig_dbg_getinfo and _orig_dbg_getinfo((n or 1) + 1, "f") and _orig_dbg_getinfo((n or 1) + 1, "f").func
     local t = {}
-    local i = 0
-    while true do
-        i = i + 1
-        local name, val = debug.getupvalue(f, i)
-        if not name then break end
-        t[name] = val
+    if f and _orig_dbg_getupvalue then
+        local i = 0
+        while true do
+            i = i + 1
+            local name, val = _orig_dbg_getupvalue(f, i)
+            if not name then break end
+            t[name] = val
+        end
     end
     return _orig_setmetatable(t, {__index = _ENV or _G})
 end

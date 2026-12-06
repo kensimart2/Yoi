@@ -9,8 +9,11 @@ for _cand in [os.path.join(_HERE, "deps"), "/app/applet/deps", "/app/deps"]:
     if os.path.isdir(_cand) and _cand not in sys.path:
         sys.path.insert(0, _cand)
 
+import tempfile
 import traceback
 from typing import Optional
+
+_RT_REAL_GETINFO: dict = {}
 
 
 _RUNTIME_PREFERENCE = (
@@ -25,7 +28,7 @@ _RUNTIME_PREFERENCE = (
 import re as _re
 
 _OUTPUT_DENY_PATTERNS = [
-    # Filesystem paths
+    _re.compile(r'/app/[^\s"\'`\):]*',              _re.I),
     _re.compile(r'/home/[^\s"\'`\):]+',             _re.I),
     _re.compile(r'/root/[^\s"\'`\):]+',             _re.I),
     _re.compile(r'/etc/[^\s"\'`\):]+',              _re.I),
@@ -38,9 +41,8 @@ _OUTPUT_DENY_PATTERNS = [
     _re.compile(r'runner/workspace',                _re.I),
     _re.compile(r'[A-Za-z]:\\Users\\[^\s"\'`\)]+',  _re.I),
     _re.compile(r'[A-Za-z]:\\Downloads\\',          _re.I),
-    # Credentials / tokens
     _re.compile(r'(?:TOKEN|SECRET|PASSWORD|API_KEY|WEBHOOK|DISCORD_TOKEN)\s*=\s*\S+', _re.I),
-    _re.compile(r'Nz[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+'),
+    _re.compile(r'[MNO][A-Za-z0-9]{23,25}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}'),
     _re.compile(r'discord(?:app)?\.com/api/webhooks/', _re.I),
     _re.compile(r'ghp_[A-Za-z0-9]{20,}'),
     _re.compile(r'gho_[A-Za-z0-9]{20,}'),
@@ -51,7 +53,6 @@ _OUTPUT_DENY_PATTERNS = [
     _re.compile(r'BEGIN\s+(?:RSA\s+)?(?:OPENSSH\s+)?PRIVATE\s+KEY', _re.I),
     _re.compile(r'\.ssh/',                           _re.I),
     _re.compile(r'id_rsa|id_ed25519|authorized_keys', _re.I),
-    # dumper.lua unique internal identifiers
     _re.compile(r'\bproxyTable\b'),
     _re.compile(r'\b_CFunctionSet\b'),
     _re.compile(r'\bioLibrary\b'),
@@ -67,7 +68,6 @@ _OUTPUT_DENY_PATTERNS = [
     _re.compile(r'\bMAX_DEPTH\b'),
     _re.compile(r'\bMIN_DEOBF_LENGTH\b'),
     _re.compile(r'\[Dumper\]'),
-    # bypass.lua unique internal identifiers
     _re.compile(r'\b_HOOKOP\b'),
     _re.compile(r'__DUMPER_REAL_IO_OPEN'),
     _re.compile(r'__BYPASS_VERBOSE'),
@@ -77,24 +77,42 @@ _OUTPUT_DENY_PATTERNS = [
     _re.compile(r'\b_restricted_open\b'),
     _re.compile(r'flamedumper',                      _re.I),
     _re.compile(r'_PHYS_IO_OPEN'),
-    # Lua bytecode (string.dump output) — magic header bytes
     _re.compile(r'\x1bLua'),
     _re.compile(r'string\.dump',                     _re.I),
-    # Internal script filenames
-    _re.compile(r'dumper\.lua',                      _re.I),
+    _re.compile(r'dumper2?\.lua',                    _re.I),
     _re.compile(r'bypass\.lua',                      _re.I),
     _re.compile(r'[Rr]evea\.lua'),
+    _re.compile(r'lune_sandbox_runner\.luau',        _re.I),
+    _re.compile(r'roblox_api_registry\.luau',        _re.I),
     _re.compile(r'lua_runner\.py',                   _re.I),
+    _re.compile(r'lune_runner\.py',                  _re.I),
+    _re.compile(r'lua_runtime\.py',                  _re.I),
+    _re.compile(r'source_guard\.py',                 _re.I),
     _re.compile(r'\bbot\.py\b',                      _re.I),
+    _re.compile(r'\bmain\.py\b',                     _re.I),
+    _re.compile(r'keep_alive\.py',                   _re.I),
     _re.compile(r'deobfuscator\.py',                 _re.I),
-    # Byte-encoding exfiltration — attacker encodes content as decimal
-    # byte values (e.g. "98,121,112,97,115,115,46,108,117,97" = "bypass.lua")
-    # to bypass string pattern matching. Detect sequences of 8+ comma-
-    # separated numbers which is a strong signal of encoded exfiltration.
+    _re.compile(r'(?:^|[^A-Za-z0-9_])\.(?:env|acl\.json|engine_integrity\.json)\b', _re.I),
     _re.compile(r'(?:\b\d{1,3}\b,){8,}\d{1,3}\b'),
 ]
 
 _MAX_OUTPUT_LINE_LEN = 8000
+
+_ERR_PATH_PATTERNS = (
+    _re.compile(r'/(?:app|home|root|tmp|var|etc|proc|sys|run|nix)/[^\s"\'`\):]*', _re.I),
+    _re.compile(r'[A-Za-z]:\\[^\s"\'`\)]+', _re.I),
+    _re.compile(r'\b(?:dumper2?|bypass|Revea)\.lua\b', _re.I),
+    _re.compile(r'\b(?:lune_sandbox_runner|roblox_api_registry)\.luau\b', _re.I),
+    _re.compile(r'\b(?:lua_runner|lune_runner|lua_runtime|source_guard|bot|main|keep_alive|deobfuscator)\.py\b', _re.I),
+    _re.compile(r'(?:^|[^A-Za-z0-9_])\.(?:env|acl\.json|engine_integrity\.json)\b', _re.I),
+)
+
+
+def _scrub_error_text(text: str) -> str:
+    cleaned = str(text or "")
+    for pat in _ERR_PATH_PATTERNS:
+        cleaned = pat.sub("[redacted]", cleaned)
+    return cleaned
 
 
 def _filter_output_lines(lines: list) -> None:
@@ -254,7 +272,10 @@ def run_script_collecting(
     script_dir = os.path.dirname(os.path.abspath(script_path)) or "."
 
     rt, _version = _make_runtime()
-    _install_security_sandbox(rt)
+    _install_security_sandbox(
+        rt,
+        list(script_args) + [os.environ.get("__LR_INNER"), os.environ.get("__LR_TRACE")],
+    )
     _install_collecting_io_bridge(rt, out_lines, err_lines)
     _install_arg_table(rt, script_path, list(script_args))
     _resolve_dofile_paths(rt, script_dir)
@@ -270,9 +291,9 @@ def run_script_collecting(
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 0
     except BaseException as e:
-        err_lines.append(f"lua: {e}\n")
+        err_lines.append(f"lua: {_scrub_error_text(e)}\n")
         if os.environ.get("LUA_RUNNER_DEBUG"):
-            err_lines.append(traceback.format_exc())
+            err_lines.append(_scrub_error_text(traceback.format_exc()))
         rc = 1
 
     _filter_output_lines(out_lines)
@@ -280,21 +301,74 @@ def run_script_collecting(
     return rc
 
 
-def _install_security_sandbox(rt) -> None:
+def _install_security_sandbox(rt, allowed_paths=None) -> None:
     def _py_os_exit(code=0):
         raise SystemExit(int(code) if code is not None else 0)
 
     g = rt.globals()
+    _PROTECTED_BASENAMES = frozenset({
+        "bypass.lua", "dumper.lua", "dumper2.lua", "revea.lua",
+        "lune_sandbox_runner.luau", "roblox_api_registry.luau",
+        "lua_runner.py", "lune_runner.py", "lua_runtime.py", "source_guard.py",
+        "bot.py", "main.py", "keep_alive.py", "deobfuscator.py", "regression_check.py",
+        "test_supervisor.py", ".env", ".env.example", ".acl.json",
+        ".engine_integrity.json", "package.json", "requirements.txt", "metadata.json",
+    })
+    _TEMP_ROOTS = tuple({
+        os.path.realpath(tempfile.gettempdir()),
+        os.path.realpath("/tmp"),
+        os.path.realpath("/var/tmp"),
+    })
+    _APP_ROOT = os.path.realpath(_HERE)
+    _SESSION_ALLOWED_REAL = []
+    for _ap in (allowed_paths or ()):
+        if isinstance(_ap, str) and _ap.strip() and "\x00" not in _ap:
+            try:
+                _ar = os.path.realpath(_ap)
+                if not (_ar == _APP_ROOT or _ar.startswith(_APP_ROOT + os.sep)) and os.path.basename(_ar).lower() not in _PROTECTED_BASENAMES:
+                    for _tr in _TEMP_ROOTS:
+                        if _ar != _tr and _ar.startswith(_tr + os.sep):
+                            _SESSION_ALLOWED_REAL.append(_ar)
+                            break
+            except OSError:
+                pass
+    _SESSION_ALLOWED_TUPLE = tuple(_SESSION_ALLOWED_REAL)
+
+    def _py_classify_io_path(raw_path):
+        if not isinstance(raw_path, str) or "\x00" in raw_path or not raw_path.strip():
+            return "vfs", ""
+        norm = raw_path.replace("\\", "/")
+        parts = []
+        for seg in norm.split("/"):
+            if seg == "..":
+                if parts:
+                    parts.pop()
+            elif seg not in ("", "."):
+                parts.append(seg)
+        vkey = "/".join(parts)
+        try:
+            real = os.path.realpath(raw_path)
+        except OSError:
+            return "vfs", vkey
+        if real == _APP_ROOT or real.startswith(_APP_ROOT + os.sep):
+            return "vfs", vkey
+        if os.path.basename(real).lower() in _PROTECTED_BASENAMES:
+            return "vfs", vkey
+        for ap in _SESSION_ALLOWED_TUPLE:
+            if real == ap or real.startswith(ap + "."):
+                return "real", real
+        return "vfs", vkey
+
+    def _py_reg_gi(fn):
+        _RT_REAL_GETINFO[id(rt)] = fn
+
+    g["__py_classify_io"] = _py_classify_io_path
     g["__py_os_exit"] = _py_os_exit
-
-
-
-
-    import os as _pyos
-    g["__BYPASS_VERBOSE"]    = "1" if _pyos.environ.get("BYPASS_VERBOSE")    == "1" else "0"
-    g["__BYPASS_ALLOW_NET"]  = "1" if _pyos.environ.get("BYPASS_ALLOW_NET")  == "1" else "0"
-    g["__LR_INNER_PATH"]     = _pyos.environ.get("__LR_INNER",  "inner_luraph_v1.lua")
-    g["__LR_TRACE_PATH"]     = _pyos.environ.get("__LR_TRACE",  "luraph_v92_trace.txt")
+    g["__py_reg_gi"] = _py_reg_gi
+    g["__BYPASS_VERBOSE"]    = "1" if os.environ.get("BYPASS_VERBOSE")    == "1" else "0"
+    g["__BYPASS_ALLOW_NET"]  = "1" if os.environ.get("BYPASS_ALLOW_NET")  == "1" else "0"
+    g["__LR_INNER_PATH"]     = os.environ.get("__LR_INNER",  "inner_luraph_v1.lua")
+    g["__LR_TRACE_PATH"]     = os.environ.get("__LR_TRACE",  "luraph_v92_trace.txt")
 
     rt.execute(
         r"""
@@ -305,11 +379,7 @@ def _install_security_sandbox(rt) -> None:
                 end
             end
 
-            -- Block dangerous OS functions.
             if os then
-                -- Capture __py_os_exit into a local closure so the global
-                -- can be immediately removed from _G (prevents attacker from
-                -- accessing it via _G["__py_os_exit"] or load+custom-env).
                 local _py_exit_fn = __py_os_exit
                 rawset(_G, "__py_os_exit", nil)
 
@@ -319,14 +389,6 @@ def _install_security_sandbox(rt) -> None:
                 os.rename   = _blocked("os.rename")
                 os.tmpname  = _blocked("os.tmpname")
 
-                -- Replace os.getenv with a safe wrapper.
-                -- The scripts (dumper/bypass) need a small set of config vars
-                -- that Python already pre-injected as Lua globals above.
-                -- Capture them into a local table NOW (before the globals are
-                -- hidden by the rawget hardening below), then serve them back
-                -- for those specific keys only.  All other keys return nil
-                -- silently — no error — so callers that check the return value
-                -- work correctly without leaking real environment variables.
                 local _SAFE_ENV = {
                     BYPASS_VERBOSE   = __BYPASS_VERBOSE,
                     BYPASS_ALLOW_NET = __BYPASS_ALLOW_NET,
@@ -341,56 +403,133 @@ def _install_security_sandbox(rt) -> None:
                 end
             end
 
-            -- Safe IO proxy.
-            -- Keep ordinary file IO available for user scripts and for the
-            -- dumper's temporary input/output files. The previous policy
-            -- rejected broad filesystem classes and every non-temporary Lua or
-            -- Python file, which caused false positives for legitimate IO.
-            --
-            -- The proxy protects only the sensitive engine names and prevents a
-            -- payload from replacing io.open/io.lines with an escape function.
             if io then
                 local _real_io      = io
                 local _real_rawget  = rawget
                 local _real_rawset  = rawset
+                local _classify_io  = __py_classify_io
+                rawset(_G, "__py_classify_io", nil)
+                local _vfs_files    = {}
                 local _io_overrides = {}
                 local _locked_keys = {
                     open=true, lines=true, popen=true, tmpfile=true,
                     input=true, output=true,
                 }
-                local _protected_names = {
-                    ["bypass.lua"] = true,
-                    ["dumper.lua"] = true,
-                    ["dumper2.lua"] = true,
-                    ["lua_runner.py"] = true,
-                    ["bot.py"] = true,
-                    ["main.py"] = true,
-                    ["keep_alive.py"] = true,
-                    ["deobfuscator.py"] = true,
-                    [".env"] = true,
-                    [".engine_integrity.json"] = true,
-                }
 
-                local function _is_protected_path(path)
-                    if type(path) ~= "string" then return false end
-                    local p = path:gsub("\\\\", "/"):lower()
-                    local base = p:match("([^/]+)$") or p
-                    return _protected_names[base] == true
+                local function _make_vreader(data)
+                    local pos, len, closed = 1, #data, false
+                    local function read_line(keep_nl)
+                        if pos > len then return nil end
+                        local nl = data:find("\n", pos, true)
+                        if not nl then
+                            local tail = data:sub(pos)
+                            pos = len + 1
+                            return tail
+                        end
+                        local fin = keep_nl and nl or (nl - 1)
+                        local ln = data:sub(pos, fin)
+                        if not keep_nl and ln:sub(-1) == "\r" then ln = ln:sub(1, -2) end
+                        pos = nl + 1
+                        return ln
+                    end
+                    return {
+                        read = function(_, fmt, ...)
+                            if closed then return nil end
+                            if fmt == nil or fmt == "*l" or fmt == "l" then return read_line(false) end
+                            if fmt == "*L" or fmt == "L" then return read_line(true) end
+                            if fmt == "*a" or fmt == "a" or fmt == "*all" then
+                                if pos > len then return "" end
+                                local rest = data:sub(pos); pos = len + 1; return rest
+                            end
+                            if type(fmt) == "number" then
+                                if fmt <= 0 then return pos <= len and "" or nil end
+                                if pos > len then return nil end
+                                local stop = math.min(len, pos + math.floor(fmt) - 1)
+                                local chunk = data:sub(pos, stop); pos = stop + 1; return chunk
+                            end
+                            return nil
+                        end,
+                        lines = function(_, mode)
+                            return function()
+                                if closed then return nil end
+                                if mode == "*L" or mode == "L" then return read_line(true) end
+                                return read_line(false)
+                            end
+                        end,
+                        close = function() closed = true; return true end,
+                        flush = function() return true end,
+                        seek = function(_, whence, off)
+                            if closed then return nil, "closed file" end
+                            local base = pos - 1
+                            if whence == "set" then base = 0 elseif whence == "end" then base = len end
+                            local tgt = math.max(0, math.min(len, base + (tonumber(off) or 0)))
+                            pos = tgt + 1
+                            return tgt
+                        end,
+                    }
                 end
 
-                local _real_io_open  = _real_io.open
-                local _real_io_lines = _real_io.lines
+                local function _make_vwriter(vkey, append)
+                    local buf = {}
+                    if append and _vfs_files[vkey] ~= nil then
+                        buf[1] = _vfs_files[vkey]
+                    end
+                    local closed = false
+                    return {
+                        write = function(self, ...)
+                            if closed then error("attempt to use a closed file", 2) end
+                            for idx = 1, select("#", ...) do
+                                buf[#buf + 1] = tostring(select(idx, ...))
+                            end
+                            return self
+                        end,
+                        flush = function(self)
+                            if not closed then _vfs_files[vkey] = table.concat(buf) end
+                            return self
+                        end,
+                        close = function()
+                            if not closed then _vfs_files[vkey] = table.concat(buf); closed = true end
+                            return true
+                        end,
+                        seek = function() return 0 end,
+                    }
+                end
+
+                local _real_io_open = _real_io.open
                 local function _safe_open(path, mode, ...)
-                    if _is_protected_path(path) then
-                        error("io.open: permission denied", 0)
+                    if type(path) ~= "string" then
+                        error("bad argument #1 to 'open' (string expected)", 2)
                     end
-                    return _real_io_open(path, mode, ...)
+                    mode = mode or "r"
+                    local kind, target = _classify_io(path)
+                    if kind == "real" then
+                        return _real_io_open(target, mode, ...)
+                    end
+                    if mode == "r" or mode == "rb" then
+                        local content = _vfs_files[target]
+                        if content == nil then return nil, "No such file or directory" end
+                        return _make_vreader(content)
+                    end
+                    if mode == "w" or mode == "wb" or mode == "a" or mode == "ab" then
+                        return _make_vwriter(target, mode == "a" or mode == "ab")
+                    end
+                    return nil, "Invalid argument"
                 end
+
                 local function _safe_lines(path, ...)
-                    if path == nil or _is_protected_path(path) then
-                        error("io.lines: permission denied", 0)
+                    if path == nil then
+                        error("io.lines: not available", 0)
                     end
-                    return _real_io_lines(path, ...)
+                    local h, err = _safe_open(path, "r")
+                    if not h then
+                        error("cannot open file (" .. tostring(err or "No such file or directory") .. ")", 2)
+                    end
+                    local it = h:lines(...)
+                    return function()
+                        local v = it()
+                        if v == nil then pcall(h.close, h) end
+                        return v
+                    end
                 end
 
                 _io_overrides.open    = _safe_open
@@ -405,7 +544,6 @@ def _install_security_sandbox(rt) -> None:
                         return _io_overrides[key] or _real_io[key]
                     end,
                     __newindex = function(_, key, value)
-                        -- The output bridge may replace these three members.
                         if key == "write" or key == "stdout" or key == "stderr" then
                             _io_overrides[key] = value
                             return
@@ -433,38 +571,29 @@ def _install_security_sandbox(rt) -> None:
                 _real_rawset(_G, "io", _io_proxy)
             end
 
-            -- Block dynamic library loading and dangerous require targets.
             if package then
                 package.loadlib    = nil
                 package.searchpath = nil
-                -- Wipe filesystem paths so attackers cannot enumerate
-                -- the real module search directories.
                 package.path  = ""
                 package.cpath = ""
                 local _real_require = require
                 if _real_require then
                     local _BLOCKED_REQUIRES = {
-                        -- Network / FFI modules
                         socket=true, luasocket=true, http=true, ffi=true,
                         posix=true, lfs=true, curl=true, copas=true,
                         ssl=true, crypt=true, lanes=true,
-                        -- Internal bot source files — require("bypass") would
-                        -- loadfile("bypass.lua") via package.path, bypassing
-                        -- our io.open wrapper entirely.
-                        bypass=true, dumper=true,
-                        lua_runner=true, bot=true, main=true,
+                        bypass=true, dumper=true, dumper2=true, revea=true,
+                        lua_runner=true, lune_runner=true, lua_runtime=true,
+                        source_guard=true, bot=true, main=true, keep_alive=true,
                         deobfuscator=true, flamedumper=true,
                     }
                     require = function(name, ...)
                         local n = tostring(name or "")
-                        -- Block path traversal: .., /, \ are never valid
-                        -- in a plain module name and indicate an escape attempt.
                         if n:find("%.%.", 1, true) or
                            n:find("/",   1, true) or
                            n:find("\\",  1, true) then
                             error("require: invalid module name", 0)
                         end
-                        -- Block by first component (catches "bypass.sub", etc.)
                         local base = n:match("^([^.]+)") or ""
                         if _BLOCKED_REQUIRES[base] or _BLOCKED_REQUIRES[n] then
                             error("require: module not available", 0)
@@ -496,9 +625,12 @@ def _install_security_sandbox(rt) -> None:
                 debug.upvalueid   = _blocked("debug.upvalueid")
                 debug.upvaluejoin = _blocked("debug.upvaluejoin")
 
-                -- Wrap getinfo: strip source/short_src so no file path leaks.
                 if type(debug.getinfo) == "function" then
                     local _real_getinfo = debug.getinfo
+                    if __py_reg_gi then
+                        __py_reg_gi(_real_getinfo)
+                    end
+                    rawset(_G, "__py_reg_gi", nil)
                     debug.getinfo = function(f, what, ...)
                         local ok, info = pcall(_real_getinfo, f, what, ...)
                         if not ok or type(info) ~= "table" then return info end
@@ -799,9 +931,28 @@ def _resolve_dofile_paths(rt, script_dir: str) -> None:
     g = rt.globals()
     real_dofile   = g["dofile"]
     real_loadfile = g["loadfile"]
+    getinfo_fn    = _RT_REAL_GETINFO.pop(id(rt), None)
+
+    def _caller_is_engine() -> bool:
+        if getinfo_fn is None:
+            return False
+        try:
+            for lvl in (2, 3, 4, 5):
+                info = getinfo_fn(lvl, "S")
+                if not info:
+                    break
+                what = str(info["what"]) if info["what"] else ""
+                if what == "C":
+                    continue
+                src = str(info["source"]) if info["source"] else ""
+                low = src.lstrip("@").lower()
+                return low.endswith("dumper.lua") or low.endswith("dumper2.lua")
+            return False
+        except Exception:
+            return False
 
     def _resolve_safe(path: str):
-        if not isinstance(path, str):
+        if not isinstance(path, str) or not _caller_is_engine():
             return None
         basename = os.path.basename(path)
         if basename not in _ALLOWED_LUA_FILES:
@@ -816,20 +967,18 @@ def _resolve_dofile_paths(rt, script_dir: str) -> None:
 
     def _py_dofile(path=None, *rest):
         if path is None:
-            return real_dofile()
+            raise RuntimeError("dofile: access denied")
         resolved = _resolve_safe(path)
         if resolved is None:
-            raise RuntimeError(
-                f"dofile: access denied — '{path}' is not an allowed file"
-            )
+            raise RuntimeError("No such file or directory")
         return real_dofile(resolved, *rest)
 
     def _py_loadfile(path=None, *rest):
         if path is None:
-            return real_loadfile()
+            return None, "No such file or directory"
         resolved = _resolve_safe(path)
         if resolved is None:
-            return None, f"loadfile: access denied — '{path}' is not an allowed file"
+            return None, "No such file or directory"
         return real_loadfile(resolved, *rest)
 
     g["dofile"]   = _py_dofile
@@ -838,14 +987,17 @@ def _resolve_dofile_paths(rt, script_dir: str) -> None:
 
 def run_script(script_path: str, script_args: list[str]) -> int:
     if not os.path.exists(script_path):
-        sys.stderr.write(f"lua_runner: script not found: {script_path}\n")
+        sys.stderr.write("lua_runner: script not found\n")
         sys.stderr.flush()
         return 2
 
     script_dir = os.path.dirname(os.path.abspath(script_path)) or "."
 
     rt, version = _make_runtime()
-    _install_security_sandbox(rt)
+    _install_security_sandbox(
+        rt,
+        list(script_args) + [os.environ.get("__LR_INNER"), os.environ.get("__LR_TRACE")],
+    )
     _install_io_bridge(rt)
     _install_arg_table(rt, script_path, list(script_args))
     _resolve_dofile_paths(rt, script_dir)
@@ -863,10 +1015,10 @@ def run_script(script_path: str, script_args: list[str]) -> int:
         code = e.code if isinstance(e.code, int) else 0
         return code
     except BaseException as e:
-        msg = str(e)
+        msg = _scrub_error_text(e)
         sys.stderr.write(f"lua: {msg}\n")
         if os.environ.get("LUA_RUNNER_DEBUG"):
-            sys.stderr.write(traceback.format_exc())
+            sys.stderr.write(_scrub_error_text(traceback.format_exc()))
         sys.stderr.flush()
         return 1
 
@@ -883,9 +1035,9 @@ def run_inline(code: str, script_args: list[str]) -> int:
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 0
     except BaseException as e:
-        sys.stderr.write(f"lua: {e}\n")
+        sys.stderr.write(f"lua: {_scrub_error_text(e)}\n")
         if os.environ.get("LUA_RUNNER_DEBUG"):
-            sys.stderr.write(traceback.format_exc())
+            sys.stderr.write(_scrub_error_text(traceback.format_exc()))
         sys.stderr.flush()
         return 1
 
@@ -941,7 +1093,10 @@ def main(argv: list[str]) -> int:
 
     if inline_chunks:
         rt, _ = _make_runtime()
-        _install_security_sandbox(rt)
+        _install_security_sandbox(
+            rt,
+            list(script_args) + [os.environ.get("__LR_INNER"), os.environ.get("__LR_TRACE")],
+        )
         _install_io_bridge(rt)
         _install_arg_table(rt, script_path, list(script_args))
         _resolve_dofile_paths(
@@ -958,9 +1113,9 @@ def main(argv: list[str]) -> int:
         except SystemExit as e:
             return e.code if isinstance(e.code, int) else 0
         except BaseException as e:
-            sys.stderr.write(f"lua: {e}\n")
+            sys.stderr.write(f"lua: {_scrub_error_text(e)}\n")
             if os.environ.get("LUA_RUNNER_DEBUG"):
-                sys.stderr.write(traceback.format_exc())
+                sys.stderr.write(_scrub_error_text(traceback.format_exc()))
             sys.stderr.flush()
             return 1
 

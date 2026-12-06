@@ -1,10 +1,9 @@
 {
-  "version": 1,
   "files": {
-    "bypass.lua": "cffd3bc6e8b2ef4cadcf8b8e57388c511dbce54d130bd009b8096ab605cab855",
-    "dumper.lua": "4da6382cbc50bb70e13e659952155cfd58d45c86eab8b367f8de356336a90ca0",
-    "lune_sandbox_runner.luau": "d8d87556d8e5099f9d951ac6ffed8d6c8302934d7d13da3a7f911b2c2c798be1",
-    "roblox_api_registry.luau": "59b8e5d5ff6e814721fc8134eecc4a08e54918f8c2e2727ba662c1542198e58c",
-    "dumper2.lua": "b07369e1a05ed68055c7830d41572441d7747c1e4329d0da2420fea50629a8d6"
+    "bypass.lua": "76dafaa6d4c5e72cc4ff24d938ca08fd4cdfd1c2e75772692e9b5e6338072ba8",
+    "dumper.lua": "0189f0e7ad04635ea547bc7f6055c77feaf82fc49a3950d949d9fcc1007db862",
+    "dumper2.lua": "1ff1173e88b8a5c268296e38156c622898165193d01050f3cc7b5275dcf39363",
+    "lune_sandbox_runner.luau": "47b9a9c06ea25c1a1020b92387f0b34107a556566355dabf916ab9095ca15bdc",
+    "roblox_api_registry.luau": "a3ed8adac9f842b482d59858f1b72f84ac9cffb0a0e256593d86b6cf683f0dc2"
   }
 }

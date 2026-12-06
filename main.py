@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as _dt
 import fcntl
 import importlib
+import json
 import os
 import shutil
 import signal
@@ -15,6 +16,7 @@ import time
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Callable
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -23,6 +25,7 @@ if DEPS_DIR.exists() and str(DEPS_DIR) not in sys.path:
     sys.path.insert(0, str(DEPS_DIR))
 
 BOT_FILE = BASE_DIR / "bot.py"
+CONTROL_STATE_FILE = BASE_DIR / ".bot_control_state.json"
 MIN_BACKOFF = 2
 MAX_BACKOFF = 60
 
@@ -165,8 +168,22 @@ def ensure_single_instance() -> None:
         pass
 
 
-def ensure_runtime_dependencies() -> None:
-    """Self-heal Python packages in ./deps and Lune 0.10.5 binary if wiped across container restarts."""
+def ensure_runtime_dependencies(log_fn: Callable[[str, str], None] | None = None) -> None:
+    def emit(msg: str, level: str = "info") -> None:
+        if log_fn is not None:
+            log_fn(msg, level)
+        else:
+            print(msg, flush=True)
+
+    dist_index = BASE_DIR / "dist" / "index.html"
+    if not dist_index.is_file() and shutil.which("npm"):
+        emit("[supervisor] Membangun antarmuka web (vite build)...", "info")
+        try:
+            subprocess.run(["npm", "run", "build"], cwd=str(BASE_DIR), check=True)
+            emit("[supervisor] Antarmuka web siap.", "info")
+        except Exception as exc:
+            emit(f"[supervisor] WARNING: Gagal build UI: {exc}", "warn")
+
     req_file = BASE_DIR / "requirements.txt"
     needs_pip = False
     try:
@@ -179,7 +196,7 @@ def ensure_runtime_dependencies() -> None:
         needs_pip = True
 
     if needs_pip and req_file.is_file():
-        print("[supervisor] Restoring Python dependencies into ./deps...", flush=True)
+        emit("[supervisor] Memulihkan dependensi Python ke ./deps...", "info")
         try:
             shutil.rmtree(DEPS_DIR, ignore_errors=True)
             DEPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -208,13 +225,13 @@ def ensure_runtime_dependencies() -> None:
             for mod_name in list(sys.modules):
                 if mod_name == "discord" or mod_name.startswith(("discord.", "aiohttp", "lupa")):
                     sys.modules.pop(mod_name, None)
-            print("[supervisor] Python dependencies restored.", flush=True)
+            emit("[supervisor] Dependensi Python siap.", "info")
         except Exception as exc:
-            print(f"[supervisor] WARNING: Failed to restore Python deps: {exc}", flush=True)
+            emit(f"[supervisor] WARNING: Gagal memulihkan dependensi Python: {exc}", "warn")
 
     lune_bin = BASE_DIR / ".tools" / "lune-0.10.5" / "lune"
     if not (lune_bin.is_file() and os.access(lune_bin, os.X_OK)):
-        print("[supervisor] Restoring Lune 0.10.5 runtime...", flush=True)
+        emit("[supervisor] Memulihkan runtime Lune 0.10.5...", "info")
         try:
             lune_bin.parent.mkdir(parents=True, exist_ok=True)
             lune_zip = Path(tempfile.gettempdir()) / "kenv1_lune.zip"
@@ -226,24 +243,47 @@ def ensure_runtime_dependencies() -> None:
                 zf.extractall(lune_bin.parent)
             lune_zip.unlink(missing_ok=True)
             os.chmod(lune_bin, 0o755)
-            print("[supervisor] Lune 0.10.5 restored.", flush=True)
+            emit("[supervisor] Runtime Lune 0.10.5 siap.", "info")
         except Exception as exc:
-            print(f"[supervisor] WARNING: Failed to restore Lune 0.10.5: {exc}", flush=True)
+            emit(f"[supervisor] WARNING: Gagal memulihkan Lune 0.10.5: {exc}", "warn")
 
 
 def _now_utc() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class BotSupervisor:
-    """Manages bot.py as a controllable child process for toggle ON/OFF and restart."""
+def load_control_state(state_path: Path | None) -> bool:
+    if state_path is None or not state_path.is_file():
+        return True
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("bot_enabled"), bool):
+            return raw["bot_enabled"]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return True
 
-    def __init__(self, keep_alive_mod: object) -> None:
+
+def save_control_state(state_path: Path | None, bot_enabled: bool) -> None:
+    if state_path is None:
+        return
+    try:
+        payload = {"bot_enabled": bool(bot_enabled), "updated_at": _now_utc()}
+        state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+class BotSupervisor:
+    def __init__(self, keep_alive_mod: object, state_path: Path | None = None, manage_deps: bool = False) -> None:
         self._ka = keep_alive_mod
+        self._state_path = state_path
+        self._manage_deps = manage_deps
+        self._deps_ready = not manage_deps
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._shutdown = threading.Event()
-        self._desired_enabled = True
+        self._desired_enabled = load_control_state(state_path)
         self._restart_requested = False
         self._restart_count = 0
         self._proc: subprocess.Popen[str] | None = None
@@ -254,6 +294,9 @@ class BotSupervisor:
     def _log(self, message: str, source: str = "supervisor", level: str = "info") -> None:
         print(message, flush=True)
         self._ka.append_log(message, source=source, level=level)
+
+    def _save_state_locked(self) -> None:
+        save_control_state(self._state_path, self._desired_enabled)
 
     def _terminate_child_locked(self) -> None:
         proc = self._proc
@@ -387,6 +430,7 @@ class BotSupervisor:
     def restart(self) -> dict[str, object]:
         with self._lock:
             self._desired_enabled = True
+            self._save_state_locked()
             self._restart_requested = True
             self._restart_count += 1
             self._backoff = MIN_BACKOFF
@@ -444,6 +488,7 @@ class BotSupervisor:
     def _start_locked(self, action_label: str) -> dict[str, object]:
         already_running = self._proc is not None and self._proc.poll() is None
         self._desired_enabled = True
+        self._save_state_locked()
         self._backoff = MIN_BACKOFF
         self._ka.update_bot_state(
             bot_enabled=True,
@@ -459,6 +504,7 @@ class BotSupervisor:
 
     def _stop_locked(self, action_label: str) -> dict[str, object]:
         self._desired_enabled = False
+        self._save_state_locked()
         self._restart_requested = False
         self._terminate_child_locked()
         self._ka.set_bot_alive(False)
@@ -484,6 +530,12 @@ class BotSupervisor:
         self._wake.set()
 
     def run_forever(self) -> None:
+        if self._manage_deps and not self._deps_ready:
+            ensure_runtime_dependencies(
+                log_fn=lambda msg, lvl: self._log(msg, source="supervisor", level=lvl)
+            )
+            self._deps_ready = True
+
         while not self._shutdown.is_set():
             with self._lock:
                 enabled = self._desired_enabled
@@ -539,6 +591,7 @@ class BotSupervisor:
                 if exit_code == 99:
                     self._log("[supervisor] Bot mendeteksi instance lain pada gateway (kode 99). Menunggu tindakan pengguna.", source="supervisor", level="error")
                     self._desired_enabled = False
+                    self._save_state_locked()
                     self._ka.update_bot_state(
                         bot_enabled=False,
                         bot_state="error",
@@ -548,6 +601,7 @@ class BotSupervisor:
                 if exit_code == 0:
                     self._log("[supervisor] Proses bot berhenti dengan kode 0.", source="supervisor", level="info")
                     self._desired_enabled = False
+                    self._save_state_locked()
                     self._ka.update_bot_state(bot_enabled=False, bot_state="stopped")
                     continue
 
@@ -576,9 +630,27 @@ class BotSupervisor:
                 self._wake.clear()
 
 
+def _parse_cli_port(argv: list[str]) -> str | None:
+    for idx, arg in enumerate(argv):
+        if arg == "--port" and idx + 1 < len(argv):
+            val = argv[idx + 1].strip()
+            if val.isdigit():
+                return val
+        elif arg.startswith("--port="):
+            val = arg.split("=", 1)[1].strip()
+            if val.isdigit():
+                return val
+    return None
+
+
 def main() -> None:
     ensure_single_instance()
-    effective_env = load_local_environment()
+    load_local_environment()
+    raw_port = os.environ.get("PORT", "").strip()
+    cli_port = _parse_cli_port(sys.argv[1:])
+    extra_port = cli_port or raw_port
+    if extra_port and extra_port != "3000":
+        os.environ["KEEP_ALIVE_EXTRA_PORT"] = extra_port
     if os.environ.get("PORT") == "8080":
         os.environ["PORT"] = "3000"
     else:
@@ -586,18 +658,20 @@ def main() -> None:
 
     import keep_alive
 
+    initial_enabled = load_control_state(CONTROL_STATE_FILE)
     eff_token, token_source = resolve_token_metadata()
     keep_alive.update_bot_state(
-        bot_enabled=True,
-        bot_state="starting",
+        bot_enabled=initial_enabled,
+        bot_state="starting" if initial_enabled else "stopped",
         token_configured=bool(eff_token),
         token_source=token_source,
         token_preview=keep_alive.mask_token(eff_token),
     )
     keep_alive.keep_alive()
     keep_alive.set_bot_alive(False)
+    keep_alive.append_log("[supervisor] Web console aktif dan siap digunakan.", source="supervisor", level="info")
 
-    supervisor = BotSupervisor(keep_alive)
+    supervisor = BotSupervisor(keep_alive, state_path=CONTROL_STATE_FILE, manage_deps=True)
     keep_alive.register_control_handlers(
         on_toggle=supervisor.toggle,
         on_start=supervisor.start,
@@ -611,8 +685,6 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
-
-    ensure_runtime_dependencies()
 
     try:
         supervisor.run_forever()

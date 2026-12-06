@@ -408,10 +408,6 @@ _LUA_SANDBOX_E = (
     'do local function _b(n) return function(...) '
     'error(n..": not available",0) end end '
 
-    # Save real io.open before wrapping
-    'rawset(_G,"__DUMPER_REAL_IO_OPEN",io.open);'
-
-    # OS wrappers
     'os.execute=_b("os.execute");'
     'os.remove=_b("os.remove");'
     'os.rename=_b("os.rename");'
@@ -425,24 +421,23 @@ _LUA_SANDBOX_E = (
     '};'
     'os.getenv=function(k) if type(k)=="string" then return _SE[k] end return nil end;'
 
-    # IO wrappers and path allowlist
     'io.popen=_b("io.popen");'
     'local _rio=io.open;'
-    'local _SB={"/etc/","/home/","/root/","/nix/","/proc/","/sys/","/run/",'
-    '"runner/workspace",".ssh/","id_rsa","id_ed25519","authorized_keys",'
-    '"dumper.lua","dumper2.lua","bypass.lua","revea.lua","lua_runner.py","bot.py",'
-    '"deobfuscator.py","main.py","keep_alive.py"};'
-    'io.open=function(p,m,...) '
-    'if type(p)=="string" then '
-    'local lp=p:lower();'
-    'for _,v in ipairs(_SB) do '
-    'if lp:find(v,1,true) then error("io.open: permission denied",0) end '
+    'local _PN={dumper=true,dumper2=true,bypass=true,revea=true,lua_runner=true,'
+    'lune_runner=true,lua_runtime=true,source_guard=true,bot=true,main=true,'
+    'keep_alive=true,deobfuscator=true,lune_sandbox_runner=true,roblox_api_registry=true,'
+    'engine_integrity=true,acl=true};'
+    'local function _allow_tmp(p) '
+    'if type(p)~="string" or p:find("\\0",1,true) or p:find("..",1,true) then return false end;'
+    'local np=p:gsub("\\\\","/"):gsub("/+","/");'
+    'if not(np:match("^/tmp/") or np:match("^/var/tmp/")) then return false end;'
+    'local lp=np:lower();'
+    'if lp:find("%.env",1,false) or lp:find("%.acl%.json",1,false) or lp:find("%.engine_integrity%.json",1,false) then return false end;'
+    'local base=(lp:match("([^/]+)$") or lp):gsub("%.[a-z0-9]+$","");'
+    'return not _PN[base];'
     'end;'
-    'local rd=(m==nil)or(not m:find("w",1,true));'
-    'if rd and(p:match("%.lua$")or p:match("%.py$"))then '
-    'if not(p:match("^/tmp/")or p:match("^/var/tmp/"))then '
-    'error("io.open: permission denied",0) '
-    'end end end;'
+    'io.open=function(p,m,...) '
+    'if not _allow_tmp(p) then return nil,"No such file or directory" end;'
     'return _rio(p,m,...) end;'
     'io.lines=_b("io.lines");'
     'io.input=_b("io.input");'
@@ -575,7 +570,7 @@ DECOMPILE_PY   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lua51
 SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "obfuscated_scripts")
 DUMP_ARCHIVE_USER_ID = 1011450300185448448
 OWNER_ID             = 1011450300185448448
-DM_COMMAND_ALLOWLIST = {1011450300185448448}
+ALLOWED_GUILD_ID     = 1534509555424301157
 DUMP_TIMEOUT_SECONDS = 180
 _LUA_SEM_BY_LOOP: dict[int, asyncio.Semaphore] = {}
 _DUMP_SEM_BY_LOOP: dict[int, asyncio.Semaphore] = {}
@@ -890,6 +885,7 @@ def _inject_dtc_stubs(code: str) -> str:
 
 
 def _apply_dtc_source_patches(code: str) -> str:
+    code = re.sub(r'(?<![a-zA-Z0-9_])-1e-3[0-9]{2}\b', '-0.0', code)
     return code
 
 
@@ -1134,8 +1130,413 @@ def _make_result_file(text: str, filename: str):
     return discord.File(BytesIO(data), filename=filename)
 
 
+_URL_LIB_HINTS = (
+    ("rayfield", "Rayfield"), ("fluent", "Fluent"), ("orion", "OrionLib"),
+    ("kavo", "Kavo"), ("linoria", "Linoria"), ("windui", "WindUI"),
+    ("venyx", "Venyx"), ("sirius", "Sirius"), ("iris", "Iris"),
+    ("roact", "Roact"), ("fusion", "Fusion"), ("janitor", "Janitor"),
+    ("trove", "Trove"), ("maid", "Maid"), ("signal", "Signal"),
+    ("promise", "Promise"), ("hydroxide", "Hydroxide"), ("simplespy", "SimpleSpy"),
+    ("remotespy", "RemoteSpy"), ("topbar", "TopbarPlus"), ("cmdr", "Cmdr"),
+)
+
+_LUA_KEYWORDS = frozenset({
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then",
+    "true", "until", "while", "continue", "export", "type",
+})
+
+_GENERIC_VAR_RE = re.compile(
+    r"^(?:_?(?:v|u|p|a|t|f|s|n|b|var|obj|tbl|fn|str|num|val|res|ret|mod|lib|arg|local|_local)\d+|L_\d+_?|l_[A-Za-z0-9_]+_\d+|_[A-Z]?\d+)$"
+)
+
+_HTTP_CALL_RE = re.compile(
+    r'^(?P<indent>[ \t]*)(?:local\s+(?P<var>[A-Za-z_]\w*)\s*=\s*)?(?P<call>(?:game:(?:HttpGet|HttpGetAsync)|HttpService:GetAsync)\(\s*(?P<q>["\'])(?P<url>https?://[^"\']+)(?P=q)\s*\))\s*;?\s*$'
+)
+
+_URL_COMMENT_RE = re.compile(r'^\s*--\s*https?://\S+\s*$')
+
+
+def _to_camel_ident(raw: str, default: str = "value") -> str:
+    chunks = re.findall(r"[A-Za-z0-9]+", raw or "")
+    if not chunks:
+        return default
+    parts: list[str] = []
+    for chunk in chunks:
+        sub = re.findall(r"[A-Z]+(?=[A-Z][a-z0-9]|[0-9]|$)|[A-Z]?[a-z]+|[0-9]+", chunk)
+        parts.extend(sub or [chunk])
+    if not parts:
+        return default
+    head = parts[0].lower()
+    rest = [p[0].upper() + p[1:].lower() for p in parts[1:] if p]
+    ident = re.sub(r"^[^A-Za-z_]+", "", head + "".join(rest))
+    if not ident or ident in _LUA_KEYWORDS:
+        return default
+    return ident[:32]
+
+
+def _extract_lib_name_from_url(url: str) -> tuple[bool, str]:
+    low = (url or "").lower()
+    for pat, name in _URL_LIB_HINTS:
+        if pat in low:
+            return True, name
+    tail = re.sub(r"\?.*$", "", url or "").rstrip("/").rsplit("/", 1)[-1]
+    tail = re.sub(r"\.luau?$", "", tail, flags=re.I)
+    clean = re.sub(r"[^A-Za-z0-9_]", "", tail).lstrip("0123456789")
+    if not clean or clean in _LUA_KEYWORDS or len(clean) > 28:
+        clean = "Library"
+    is_lib = any(k in low for k in ("library", "uilib", "ui.lua", "/ui/", "gui.lua", "module"))
+    return is_lib, clean
+
+
+def _lex_lua_tokens(src: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if src.startswith("--", i):
+            eq_match = re.match(r"--\[(=*)\[", src[i:])
+            if eq_match:
+                close_seq = "]" + eq_match.group(1) + "]"
+                end = src.find(close_seq, i + len(eq_match.group(0)))
+                j = end + len(close_seq) if end != -1 else n
+                tokens.append(("comment", src[i:j]))
+                i = j
+                continue
+            end = src.find("\n", i)
+            j = end if end != -1 else n
+            tokens.append(("comment", src[i:j]))
+            i = j
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == q:
+                    j += 1
+                    break
+                if src[j] == "\n":
+                    break
+                j += 1
+            tokens.append(("string", src[i:j]))
+            i = j
+            continue
+        if ch == "[":
+            eq_match = re.match(r"\[(=*)\[", src[i:])
+            if eq_match:
+                close_seq = "]" + eq_match.group(1) + "]"
+                end = src.find(close_seq, i + len(eq_match.group(0)))
+                j = end + len(close_seq) if end != -1 else n
+                tokens.append(("string", src[i:j]))
+                i = j
+                continue
+        if ch == "\n":
+            tokens.append(("nl", "\n"))
+            i += 1
+            continue
+        if ch in " \t\r":
+            j = i + 1
+            while j < n and src[j] in " \t\r":
+                j += 1
+            tokens.append(("ws", " "))
+            i = j
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            tokens.append(("word", src[i:j]))
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in "._"):
+                j += 1
+            tokens.append(("num", src[i:j]))
+            i = j
+            continue
+        tokens.append(("sym", ch))
+        i += 1
+    return tokens
+
+
+def _infer_rhs_var_name(rhs_text: str, following_lines: list[str], old_name: str) -> str | None:
+    m = re.search(r'game:(?:GetService|FindService)\(\s*(["\'])([A-Za-z_]\w*)\1\s*\)', rhs_text)
+    if m:
+        return m.group(2)
+    m = re.search(r'loadstring\(\s*game:(?:HttpGet|HttpGetAsync)\(\s*(["\'])(https?://[^"\']+)\1\s*\)\s*\)', rhs_text)
+    if m:
+        _, lib_name = _extract_lib_name_from_url(m.group(2))
+        return lib_name
+    m = re.search(r'Instance\.new\(\s*(["\'])([A-Za-z_]\w*)\1', rhs_text)
+    if m:
+        cls_name = m.group(2)
+        name_pat = re.compile(rf'^\s*{re.escape(old_name)}\s*\.\s*Name\s*=\s*(["\'])([^"\']+)\1')
+        for fl in following_lines[:15]:
+            nm = name_pat.match(fl)
+            if nm:
+                cand = _to_camel_ident(nm.group(2), "")
+                if cand:
+                    return cand
+        return _to_camel_ident(cls_name, "instance")
+    m = re.search(r':(?:WaitForChild|FindFirstChild|FindFirstChildOfClass|FindFirstChildWhichIsA)\(\s*(["\'])([^"\']+)\1', rhs_text)
+    if m:
+        return _to_camel_ident(m.group(2), "child")
+    if ".LocalPlayer" in rhs_text:
+        return "localPlayer"
+    if ".Character" in rhs_text and ".CharacterAdded" not in rhs_text:
+        return "character"
+    if ":Connect(" in rhs_text or ":Once(" in rhs_text:
+        return "connection"
+    if "TweenService:Create(" in rhs_text:
+        return "tween"
+    if rhs_text.startswith("Vector3.new"):
+        return "vec3"
+    if rhs_text.startswith("Vector2.new"):
+        return "vec2"
+    if rhs_text.startswith("CFrame.new") or rhs_text.startswith("CFrame.Angles"):
+        return "cframe"
+    if rhs_text.startswith("Color3."):
+        return "color"
+    if rhs_text.startswith("UDim2."):
+        return "size"
+    if rhs_text.startswith("TweenInfo.new"):
+        return "tweenInfo"
+    if rhs_text.startswith("OverlapParams.new"):
+        return "overlapParams"
+    if rhs_text.startswith("RaycastParams.new"):
+        return "rayParams"
+    if rhs_text.startswith("function(") or rhs_text.startswith("function "):
+        return "callback"
+    if rhs_text.startswith("{"):
+        return "config"
+    if re.match(r'^["\']https?://', rhs_text):
+        return "url"
+    return None
+
+
+def _auto_rename_lua_vars(src: str) -> str:
+    tokens = _lex_lua_tokens(src)
+    if not tokens:
+        return src
+
+    lines: list[list[tuple[str, str]]] = [[]]
+    for kind, val in tokens:
+        if kind == "nl":
+            lines.append([])
+        else:
+            lines[-1].append((kind, val))
+
+    line_texts = ["".join(v for _, v in lt) for lt in lines]
+    used_names: set[str] = set(_LUA_KEYWORDS)
+    for kind, val in tokens:
+        if kind == "word" and not _GENERIC_VAR_RE.match(val):
+            used_names.add(val)
+
+    def _alloc_name(base: str) -> str:
+        if base not in used_names:
+            used_names.add(base)
+            return base
+        idx = 2
+        while f"{base}{idx}" in used_names:
+            idx += 1
+        cand = f"{base}{idx}"
+        used_names.add(cand)
+        return cand
+
+    rename_plan: list[tuple[int, str, str]] = []
+    local_decl_re = re.compile(r'^\s*local\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*;?\s*$')
+    for li, lt in enumerate(line_texts):
+        if lt.lstrip().startswith("--"):
+            continue
+        m = local_decl_re.match(lt)
+        if not m:
+            continue
+        var_name, rhs = m.group(1), m.group(2)
+        is_generic = bool(_GENERIC_VAR_RE.match(var_name))
+        is_short_service = bool(
+            re.search(r'game:(?:GetService|FindService)\(', rhs)
+            and len(var_name) <= 4
+            and var_name != "game"
+        )
+        is_auto_inst = False
+        cls_camel = ""
+        m_cls = re.search(r'Instance\.new\(\s*(["\'])([A-Za-z_]\w*)\1', rhs)
+        if m_cls:
+            cls_nm = m_cls.group(2)
+            cls_camel = _to_camel_ident(cls_nm, "")
+            cls_legacy = cls_nm[0].lower() + cls_nm[1:] if cls_nm else ""
+            if cls_camel and re.fullmatch(
+                rf"(?:{re.escape(cls_camel)}|{re.escape(cls_legacy)})\d*",
+                var_name,
+            ):
+                is_auto_inst = True
+        if not is_generic and not is_short_service and not is_auto_inst:
+            continue
+        suggested = _infer_rhs_var_name(rhs, line_texts[li + 1 : li + 16], var_name)
+        if not suggested or suggested == var_name:
+            continue
+        if is_auto_inst and not is_generic and suggested == cls_camel and re.fullmatch(rf"{re.escape(cls_camel)}\d*", var_name):
+            continue
+        if is_short_service and suggested not in used_names:
+            used_names.add(suggested)
+            new_name = suggested
+        else:
+            new_name = _alloc_name(suggested)
+        rename_plan.append((li, var_name, new_name))
+
+    if not rename_plan:
+        return src
+
+    active_maps: list[dict[str, str]] = [{} for _ in lines]
+    for decl_li, old_name, new_name in rename_plan:
+        for j in range(decl_li, len(lines)):
+            active_maps[j][old_name] = new_name
+
+    out_chunks: list[str] = []
+    for li, ltoks in enumerate(lines):
+        rmap = active_maps[li]
+        if not rmap:
+            out_chunks.append(line_texts[li])
+            continue
+        sig_positions = [idx for idx, (k, _) in enumerate(ltoks) if k not in ("ws", "comment")]
+        sig_pos_lookup = {idx: pos for pos, idx in enumerate(sig_positions)}
+        rebuilt: list[str] = []
+        for idx, (kind, val) in enumerate(ltoks):
+            if kind == "word" and val in rmap:
+                pos = sig_pos_lookup.get(idx, -1)
+                prev_tok = ltoks[sig_positions[pos - 1]] if pos > 0 else ("", "")
+                next_tok = ltoks[sig_positions[pos + 1]] if pos + 1 < len(sig_positions) else ("", "")
+                is_member = prev_tok[0] == "sym" and prev_tok[1] in (".", ":")
+                is_table_key = (
+                    prev_tok[0] == "sym" and prev_tok[1] in ("{", ",", ";")
+                    and next_tok[0] == "sym" and next_tok[1] == "="
+                )
+                if not is_member and not is_table_key:
+                    rebuilt.append(rmap[val])
+                    continue
+            rebuilt.append(val)
+        out_chunks.append("".join(rebuilt))
+    return "\n".join(out_chunks)
+
+
+def _beautify_dump_output(code: str) -> str:
+    if not code or not code.strip():
+        return code or ""
+    raw_lines = code.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept_header = ""
+    if raw_lines and raw_lines[0].strip() == GENERATED_HEADER:
+        kept_header = GENERATED_HEADER
+        raw_lines = raw_lines[1:]
+
+    merged_lines: list[str] = []
+    declared_services: set[str] = set()
+    seen_url_calls: set[str] = set()
+    inst_counts: dict[str, int] = {}
+    inst_by_class: dict[str, str] = {}
+    declared_vars: set[str] = set()
+    i = 0
+    total = len(raw_lines)
+    while i < total:
+        line = raw_lines[i]
+        stripped = line.strip()
+        if _URL_COMMENT_RE.match(line):
+            i += 1
+            continue
+
+        m_http = _HTTP_CALL_RE.match(line)
+        if m_http:
+            indent_ws = m_http.group("indent") or ""
+            var_name = m_http.group("var")
+            call_expr = m_http.group("call")
+            url = m_http.group("url")
+            j = i + 1
+            consumed_next = False
+            while j < total and not raw_lines[j].strip():
+                j += 1
+            if j < total:
+                nxt = raw_lines[j].strip()
+                if _URL_COMMENT_RE.match(nxt) or re.match(r'^loadstring\(\s*["\']?--', nxt):
+                    consumed_next = True
+                    i = j
+            is_lib, lib_name = _extract_lib_name_from_url(url)
+            call_stmt = f"loadstring({call_expr})()"
+            if var_name:
+                if _GENERIC_VAR_RE.match(var_name):
+                    var_name = lib_name
+                declared_vars.add(var_name)
+                stmt = f"{indent_ws}local {var_name} = {call_stmt}"
+            elif is_lib:
+                declared_vars.add(lib_name)
+                stmt = f"{indent_ws}local {lib_name} = {call_stmt}"
+            else:
+                stmt = f"{indent_ws}{call_stmt}"
+            if consumed_next or stmt not in seen_url_calls:
+                seen_url_calls.add(stmt)
+                merged_lines.append(stmt)
+            i += 1
+            continue
+
+        m_svc = re.match(r'^([ \t]*)game:(GetService|FindService)\(\s*(["\'])([A-Za-z_]\w*)\3\s*\)\s*;?\s*$', line)
+        if m_svc:
+            svc_name = m_svc.group(4)
+            if svc_name not in declared_services:
+                declared_services.add(svc_name)
+                declared_vars.add(svc_name)
+                merged_lines.append(f'{m_svc.group(1)}local {svc_name} = game:{m_svc.group(2)}("{svc_name}")')
+            i += 1
+            continue
+
+        m_svc_decl = re.match(r'^\s*local\s+([A-Za-z_]\w*)\s*=\s*game:(?:GetService|FindService)\(\s*(["\'])([A-Za-z_]\w*)\2\s*\)', line)
+        if m_svc_decl:
+            declared_vars.add(m_svc_decl.group(1))
+            declared_services.add(m_svc_decl.group(3))
+
+        m_inst_decl = re.match(r'^\s*local\s+([A-Za-z_]\w*)\s*=\s*Instance\.new\(\s*(["\'])([A-Za-z_]\w*)\2', line)
+        if m_inst_decl:
+            declared_vars.add(m_inst_decl.group(1))
+            inst_by_class[m_inst_decl.group(3)] = m_inst_decl.group(1)
+
+        m_inst = re.match(r'^([ \t]*)(Instance\.new\((.+)\))\s*;?\s*$', line)
+        if m_inst:
+            cls_match = re.match(r'^\s*(["\'])([A-Za-z_]\w*)\1', m_inst.group(3))
+            cls_name = cls_match.group(2) if cls_match else ""
+            base = _to_camel_ident(cls_name, "instance") if cls_name else "instance"
+            cnt = inst_counts.get(base, 0) + 1
+            inst_counts[base] = cnt
+            var = base if cnt == 1 else f"{base}{cnt}"
+            declared_vars.add(var)
+            if cls_name:
+                inst_by_class[cls_name] = var
+            merged_lines.append(f"{m_inst.group(1)}local {var} = {m_inst.group(2)}")
+            i += 1
+            continue
+
+        m_bare_call = re.match(r'^([ \t]*)([A-Za-z_]\w*)(:[A-Za-z_]\w*\(.*\)\s*;?\s*)$', line)
+        if m_bare_call and m_bare_call.group(2) in inst_by_class and m_bare_call.group(2) not in declared_vars:
+            line = f"{m_bare_call.group(1)}{inst_by_class[m_bare_call.group(2)]}{m_bare_call.group(3)}"
+
+        if stripped or (merged_lines and merged_lines[-1] != ""):
+            merged_lines.append(line)
+        i += 1
+
+    body = "\n".join(merged_lines).strip()
+    if body:
+        body = _auto_rename_lua_vars(body)
+        formatted = _beautify_lua_fallback(body)
+        if formatted:
+            body = formatted
+    if kept_header:
+        return f"{kept_header}\n{body}" if body else kept_header
+    return body
+
+
 def _with_generated_header(text: str) -> str:
-    clean = (text or "").strip()
+    clean = _beautify_dump_output((text or "").strip())
     if clean.startswith(GENERATED_HEADER):
         return clean
     return f"{GENERATED_HEADER}\n{clean}" if clean else GENERATED_HEADER
@@ -1267,6 +1668,7 @@ async def _create_raw_paste(text: str) -> str | None:
 
 
 _PATH_PATTERNS = [
+    re.compile(r'/app/[^\s"\'`\):]*(?::\d+)*'),
     re.compile(r'/home/[^\s"\'`\):]+(?::\d+)*'),
     re.compile(r'/root/[^\s"\'`\):]+(?::\d+)*'),
     re.compile(r'/tmp/[^\s"\'`\):]+(?::\d+)*'),
@@ -1289,7 +1691,7 @@ _BLOCKED_OUTPUT_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'[Vv]olume in drive'),                        "[DIR_LISTING_REDACTED]"),
     (re.compile(r'(?:TOKEN|SECRET|PASSWORD|API_KEY|WEBHOOK|PRIVATE_KEY|ACCESS_KEY|AUTH_TOKEN)\s*=\s*\S+', re.I),
                                                                "[CREDENTIAL_REDACTED]"),
-    (re.compile(r'Nz[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+'),
+    (re.compile(r'[MNO][A-Za-z0-9]{23,25}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}'),
                                                                "[DISCORD_TOKEN_REDACTED]"),
     (re.compile(r'discord(?:app)?\.com/api/webhooks/\S+', re.I),
                                                                "[WEBHOOK_REDACTED]"),
@@ -1311,8 +1713,8 @@ _BLOCKED_OUTPUT_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'io\.popen\s*\('),                                     "[POPEN_REDACTED]"),
     (re.compile(r'C:\\[Uu]sers\\[^\s]{1,60}'),                         "[PATH_REDACTED]"),
     (re.compile(r'C:\\[Dd]ownloads\\[^\s]{0,60}'),                     "[PATH_REDACTED]"),
-    # dumper.lua unique internal identifiers — if these appear in output,
-    # the file content was read and printed.
+    (re.compile(r'(?:^|[^A-Za-z0-9_])\.(?:env|acl\.json|engine_integrity\.json)\b', re.I),
+                                                                        "[INTERNAL_REDACTED]"),
     (re.compile(r'\bproxyTable\b'),                                     "[INTERNAL_REDACTED]"),
     (re.compile(r'\b_CFunctionSet\b'),                                  "[INTERNAL_REDACTED]"),
     (re.compile(r'\bioLibrary\b'),                                      "[INTERNAL_REDACTED]"),
@@ -1325,7 +1727,6 @@ _BLOCKED_OUTPUT_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'\bdumperState\b'),                                    "[INTERNAL_REDACTED]"),
     (re.compile(r'\bMIN_DEOBF_LENGTH\b'),                               "[INTERNAL_REDACTED]"),
     (re.compile(r'\[Dumper\]'),                                         "[INTERNAL_REDACTED]"),
-    # bypass.lua unique internal identifiers
     (re.compile(r'\b_HOOKOP\b'),                                        "[INTERNAL_REDACTED]"),
     (re.compile(r'__DUMPER_REAL_IO_OPEN'),                              "[INTERNAL_REDACTED]"),
     (re.compile(r'__BYPASS_VERBOSE'),                                   "[INTERNAL_REDACTED]"),
@@ -1335,16 +1736,17 @@ _BLOCKED_OUTPUT_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'\b_restricted_open\b'),                               "[INTERNAL_REDACTED]"),
     (re.compile(r'flamedumper', re.I),                                  "[INTERNAL_REDACTED]"),
     (re.compile(r'_PHYS_IO_OPEN'),                                      "[INTERNAL_REDACTED]"),
-    # Lua bytecode leak (string.dump output starts with \x1bLua)
     (re.compile(r'\x1bLua'),                                            "[BYTECODE_REDACTED]"),
     (re.compile(r'string\.dump', re.I),                                 "[BYTECODE_REDACTED]"),
 ]
 
 _INTERNAL_SCRIPT_PATTERNS = [
-    re.compile(r"\b(?:dumper|dumper2|bypass|lua_runner|lua_runtime|lune_runner|"
+    re.compile(r"\b(?:dumper|dumper2|bypass|revea|lua_runner|lua_runtime|lune_runner|"
                r"lune_sandbox_runner|roblox_api_registry|deobfuscator|source_guard|"
+               r"bot|main|keep_alive|regression_check|test_supervisor|"
                r"dump_luraph|patch_and_dump_v92|trace_to_lua|patch_dump|"
                r"lua51_decompile)\.(?:lua|luau|py)\b", re.I),
+    re.compile(r"\b(?:requirements\.txt|package\.json|metadata\.json)\b", re.I),
     re.compile(r'\[string\s+"[^"]*"\]'),
 ]
 
@@ -2037,15 +2439,33 @@ def _detect_encoding_types(src: str) -> list[str]:
 def _lua_looks_valid(s: str) -> bool:
     if not s or not s.strip():
         return False
-    if len(s) < 8:
+    stripped = s.strip()
+    if len(stripped) < 8:
         return False
-    printable_ratio = sum(1 for c in s if c.isprintable() or c in '\n\r\t') / max(len(s), 1)
-    if printable_ratio < 0.85:
+    if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', stripped):
         return False
-    return bool(re.search(
-        r'\blocal\b|\bfunction\b|\bend\b|\breturn\b|\bloadstring\b|\bload\b|\bif\b|\bfor\b|\bthen\b',
-        s
+    printable_ratio = sum(1 for c in stripped if c.isprintable() or c in '\n\r\t') / max(len(stripped), 1)
+    if printable_ratio < 0.90:
+        return False
+    if len(stripped) >= 20 and not any(c in stripped for c in ' \t\n\r(='):
+        return False
+    has_stmt = bool(re.search(
+        r'(?:^|[\s;])local\s+[A-Za-z_]\w*'
+        r'|(?:^|[\s;])function\s*[A-Za-z_(]'
+        r'|(?:^|[\s;])return(?:\s+|$|;|\()'
+        r'|(?:^|[\s;])if\b[\s\S]+\bthen\b'
+        r'|(?:^|[\s;])for\b[\s\S]+\bdo\b'
+        r'|(?:^|[\s;])while\b[\s\S]+\bdo\b'
+        r'|\b(?:loadstring|load|print|warn|require|pcall|xpcall)\s*\(',
+        stripped,
     ))
+    if has_stmt:
+        return True
+    kw_hits = re.findall(
+        r'(?:^|[\s;()])(local|function|end|return|loadstring|load|if|for|then|do|while|repeat|until)(?=[\s;()]|$)',
+        stripped,
+    )
+    return len(set(kw_hits)) >= 2
 
 
 def _safe_int_expr(expr: str) -> int:
@@ -2740,54 +3160,9 @@ def _decompile_lua51_bytecode(bytecode_bytes: bytes) -> str:
 
 _VULN_PATTERNS: list[tuple[str, str, re.Pattern]] = [
     (
-        "os.getenv",
-        "can expose server environment variables (secrets / API keys)",
-        re.compile(r'\bos\s*\.\s*getenv\b'),
-    ),
-    (
-        "io.open",
-        "reads arbitrary files from disk (Universal Reader attack vector)",
-        re.compile(r'\bio\s*\.\s*open\b'),
-    ),
-    (
         "io.popen",
         "executes shell commands via pipe",
         re.compile(r'\bio\s*\.\s*popen\b'),
-    ),
-    (
-        "io.lines",
-        "reads files line-by-line from disk",
-        re.compile(r'\bio\s*\.\s*lines\b'),
-    ),
-    (
-        "io.input / io.output",
-        "redirects standard file handles to arbitrary files",
-        re.compile(r'\bio\s*\.\s*(?:input|output)\b'),
-    ),
-    (
-        "debug.sethook",
-        "installs instruction hooks that can interfere with the sandbox",
-        re.compile(r'\bdebug\s*\.\s*sethook\b'),
-    ),
-    (
-        "os.execute",
-        "executes arbitrary shell commands on the host",
-        re.compile(r'\bos\s*\.\s*execute\b'),
-    ),
-    (
-        "dofile / loadfile",
-        "loads and executes arbitrary Lua files from disk",
-        re.compile(r'\b(?:dofile|loadfile)\s*\('),
-    ),
-    (
-        "string.dump",
-        "extracts Lua bytecode which embeds source paths and string constants",
-        re.compile(r'\bstring\s*\.\s*dump\b'),
-    ),
-    (
-        "debug.getlocal / debug.setlocal",
-        "can inspect or overwrite local variables inside sandboxed functions",
-        re.compile(r'\bdebug\s*\.\s*(?:getlocal|setlocal|getregistry)\b'),
     ),
 ]
 
@@ -2845,10 +3220,7 @@ def _normalized_environment_probe_source(lua_code: str) -> str | None:
 
 
 _L_HARD_BLOCK_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
-    (re.compile(r"\breadfile\b", re.I), "file-reader capability"),
-    (re.compile(r"\bio\s*\.\s*open\b", re.I), "file-open capability"),
     (re.compile(r"\bio\s*\.\s*popen\b", re.I), "process pipe capability"),
-    (re.compile(r"\bdebug\s*\.\s*traceback\b", re.I), "stack-trace probing"),
 )
 
 
@@ -2933,7 +3305,7 @@ async def _send_warning_embed(message: discord.Message, warning_count: int) -> N
 async def _send_blacklist_embed(message: discord.Message) -> None:
     embed = discord.Embed(
         title="You are blacklisted due to a vulnerability and highly suspicious.",
-        description="Access to this bot has been revoked. Only the owner can restore access with `.wl`.",
+        description="Access to this bot has been revoked.",
         color=0xe74c3c,
     )
     embed.set_footer(text="kenV1 | envlogger • Security enforcement")
@@ -4171,6 +4543,8 @@ def _beautify_lua_fallback(lua_code: str) -> str:
     for ltoks in line_tokens:
         raw_text = "".join(v for _, v in ltoks).strip()
         if not raw_text:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
             continue
         lead_dedent = False
         for k, v in ltoks:
@@ -4187,6 +4561,8 @@ def _beautify_lua_fallback(lua_code: str) -> str:
             if k == "word":
                 if v in ("function", "do", "then", "repeat"):
                     delta += 1
+                elif v == "elseif":
+                    delta -= 1
                 elif v in ("end", "until"):
                     delta -= 1
             elif k == "sym":
@@ -4196,6 +4572,8 @@ def _beautify_lua_fallback(lua_code: str) -> str:
                     delta -= 1
         indent = max(0, indent + delta)
 
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
     return "\n".join(out_lines)
 
 
@@ -4561,8 +4939,7 @@ async def on_message(message: discord.Message):
         return
     if _mark_message_handled(message.id):
         return
-    if message.guild is None and message.author.id not in DM_COMMAND_ALLOWLIST:
-        await message.reply("son, don't dm in my cute bot")
+    if message.guild is None or message.guild.id != ALLOWED_GUILD_ID:
         return
     content = message.content.strip()
 
@@ -4585,70 +4962,6 @@ async def on_message(message: discord.Message):
             pass
         return
 
-    if content.lower().rstrip() in (".help",):
-        embed = discord.Embed(
-            title="kenV1 | envlogger Help",
-            description="Available commands.",
-            color=0x3498db
-        )
-        embed.add_field(
-            name=".help",
-            value="Shows this help message.",
-            inline=False
-        )
-        embed.add_field(
-            name=".ping",
-            value="Check the bot's WebSocket and round-trip latency.",
-            inline=False
-        )
-        embed.add_field(
-            name=".info",
-            value="Show bot version, host info and command count.",
-            inline=False
-        )
-        embed.add_field(
-            name=".uptime",
-            value="Show how long the bot has been online since the last restart.",
-            inline=False
-        )
-        embed.add_field(
-            name=".invite",
-            value="Get the bot's invite link and the support server.",
-            inline=False
-        )
-        embed.add_field(
-            name=".l",
-            value="Dump and deobfuscate a Lua/Luau script.",
-            inline=False
-        )
-        embed.add_field(
-            name=".beautiful   (alias: .b)",
-            value="Beautify and clean up a Lua/Luau script.",
-            inline=False
-        )
-        embed.set_footer(text="kenV1 | envlogger")
-        await _reply_anim(message, embed)
-        return
-
-    if content.lower().rstrip() in (".info",):
-        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        lua_info = f"`{LUA_RUNTIME_DESC}`" if LUA_AVAILABLE else "_not detected_"
-        embed = discord.Embed(
-            title="ℹ️ kenV1 | envlogger",
-            description="Bot information and runtime status",
-            color=0x1abc9c,
-        )
-        embed.add_field(name="Servers",  value=str(len(bot.guilds)),                      inline=True)
-        embed.add_field(name="Users",    value=str(sum(g.member_count or 0 for g in bot.guilds)), inline=True)
-        embed.add_field(name="Latency",  value=f"{round(bot.latency*1000)} ms",           inline=True)
-        embed.add_field(name="Uptime",   value=_format_uptime(time.time() - BOT_START_TIME), inline=True)
-        embed.add_field(name="Python",   value=py_ver,                                    inline=True)
-        embed.add_field(name="discord.py", value=discord.__version__,                     inline=True)
-        embed.add_field(name="Lua",      value=lua_info,                                  inline=False)
-        embed.set_footer(text="kenV1 | envlogger")
-        await _reply_anim(message, embed)
-        return
-
     if content.lower().rstrip() in (".uptime",):
         up = _format_uptime(time.time() - BOT_START_TIME)
         embed = discord.Embed(
@@ -4660,269 +4973,14 @@ async def on_message(message: discord.Message):
         await _reply_anim(message, embed)
         return
 
-    if content.lower().rstrip() in (".invite",):
-        try:
-            invite_url = discord.utils.oauth_url(
-                bot.user.id,
-                permissions=discord.Permissions(
-                    send_messages=True, embed_links=True, attach_files=True,
-                    read_message_history=True, add_reactions=True,
-                ),
-                scopes=("bot",),
-            )
-        except Exception:
-            invite_url = "https://discord.com/oauth2/authorize"
-        embed = discord.Embed(
-            title="🔗 Invite kenV1 | envlogger",
-            description=(
-                f"[Invite the bot to your server]({invite_url})\n"
-                f"[Join the support server](https://discord.gg/ypVcca6cvp)"
-            ),
-            color=0x5865F2,
-        )
-        embed.set_footer(text="kenV1 | envlogger")
-        await _reply_anim(message, embed)
-        return
+    _cmd_prefix = None
+    if content.startswith(".l2") and (len(content) == 3 or content[3] in (" ", "\t", "\n", "\r", "`")):
+        _cmd_prefix = ".l2"
+    elif content.startswith(".l") and (len(content) == 2 or content[2] in (" ", "\t", "\n", "\r", "`")):
+        _cmd_prefix = ".l"
 
-    if content.startswith(".access") and message.author.id == OWNER_ID:
-        parts = content.split()
-        target_id = None
-        if message.mentions:
-            target_id = message.mentions[0].id
-            target_name = str(message.mentions[0])
-        elif len(parts) >= 2 and parts[1].isdigit():
-            target_id = int(parts[1])
-            target_name = parts[1]
-        if target_id:
-            _grant_access(target_id)
-            await message.reply(f"Access granted to `{target_name}` (`{target_id}`). They can use the dumper again.")
-        return
-
-    if content.startswith(".unaccess") and message.author.id == OWNER_ID:
-        parts = content.split()
-        target_id = None
-        if message.mentions:
-            target_id = message.mentions[0].id
-            target_name = str(message.mentions[0])
-        elif len(parts) >= 2 and parts[1].isdigit():
-            target_id = int(parts[1])
-            target_name = parts[1]
-        if target_id:
-            _revoke_access(target_id)
-            await message.reply(f"Access permanently revoked for `{target_name}` (`{target_id}`).")
-        return
-
-    if content.strip() == ".blacklist" and message.author.id == OWNER_ID:
-        entries = _get_blacklist_entries()
-        if not entries:
-            embed = discord.Embed(
-                title="Blacklist",
-                description="No users are currently blacklisted.",
-                color=0x2c2f33,
-            )
-            embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-            return
-
-        lines = []
-        for i, e in enumerate(entries, 1):
-            uid   = e["user_id"]
-            ts    = e["banned_at"]
-            why   = e["reason"]
-            dt    = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts)) if ts else "unknown"
-            label = "vuln attempt" if why == "vuln_attempt" else "manual revoke"
-            lines.append(f"`{i}.` <@{uid}> (`{uid}`)\n    ↳ {label} ({dt})")
-
-        per_page = 10
-        pages    = [lines[i:i+per_page] for i in range(0, len(lines), per_page)]
-        for idx, page in enumerate(pages, 1):
-            embed = discord.Embed(
-                title=f"Blacklist: {len(entries)} user{'s' if len(entries) != 1 else ''}",
-                description="\n\n".join(page),
-                color=0xe74c3c,
-            )
-            if len(pages) > 1:
-                embed.set_footer(text=f"kenV1 | envlogger • Page {idx}/{len(pages)}")
-            else:
-                embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-        return
-
-    if (content.startswith(".whitelist") or content.startswith(".wl")) and message.author.id == OWNER_ID:
-        if content.startswith(".whitelist"):
-            rest_wl = content[len(".whitelist"):].strip()
-        else:
-            rest_wl = content[3:].strip()
-        parts = rest_wl.split()
-        target_id = None
-        target_name = None
-        if message.mentions:
-            target_id = message.mentions[0].id
-            target_name = str(message.mentions[0])
-        elif parts and parts[0].isdigit():
-            target_id = int(parts[0])
-            target_name = parts[0]
-        elif parts:
-            try:
-                found_user = await bot.fetch_user(int(parts[0].strip("<@!>")))
-                target_id = found_user.id
-                target_name = str(found_user)
-            except Exception:
-                target_id = None
-        if target_id:
-            _grant_access(target_id)
-            embed = discord.Embed(
-                title="✅ Whitelisted",
-                description=f"<@{target_id}> (`{target_id}`) can now use all commands.",
-                color=0x2ecc71,
-            )
-            embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-        else:
-            await message.reply("Usage: `.whitelist @user` or `.whitelist <user_id>`")
-        return
-
-    if content.startswith(".bl") and message.author.id == OWNER_ID:
-        parts = content.split()
-        target_id = None
-        if message.mentions:
-            target_id = message.mentions[0].id
-            target_name = str(message.mentions[0])
-        elif len(parts) >= 2 and parts[1].isdigit():
-            target_id = int(parts[1])
-            target_name = parts[1]
-        if target_id:
-            if target_id == OWNER_ID:
-                await message.reply("You cannot blacklist yourself.")
-                return
-            _revoke_access(target_id)
-            embed = discord.Embed(
-                title="🚫 Blacklisted",
-                description=f"<@{target_id}> (`{target_id}`) can no longer use commands.",
-                color=0xe74c3c,
-            )
-            embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-        else:
-            await message.reply("Usage: `.bl @user` or `.bl <user_id>`")
-        return
-
-    if content.startswith(".beautiful") or (content.startswith(".b") and (len(content) == 2 or content[2] in (" ", "\t", "\n", "`"))):
-        rest = content[10:].strip() if content.startswith(".beautiful") else content[2:].strip()
-
-        if message.author.id != OWNER_ID and _is_blacklisted(message.author.id):
-            embed = discord.Embed(
-                title="Access Denied",
-                description="You are blacklisted from using this bot.",
-                color=0x2c2f33,
-            )
-            embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-            return
-
-        lua_code = None
-        source_name = "inline"
-
-        if rest:
-            rest_stripped = rest.strip().strip("<>").strip()
-            url_match = re.search(r"https?://\S+", rest_stripped)
-            if url_match and url_match.group(0).rstrip(">").strip() == rest_stripped.rstrip(">").strip():
-                url = _normalize_raw_url(rest_stripped)
-                try:
-                    fetched = await _fetch_raw_url(url)
-                    if fetched is None:
-                        await message.reply("Could not fetch content from that URL.")
-                        return
-                    lua_code = fetched
-                    source_name = url
-                except Exception as e:
-                    await message.reply(f"Failed to fetch URL: {e}")
-                    return
-
-        if lua_code is None and message.attachments:
-            att = message.attachments[0]
-            if att.filename.endswith(".lua") or att.filename.endswith(".txt"):
-                source_name = att.filename
-                try:
-                    data = await att.read()
-                    lua_code = data.decode("utf-8", errors="replace")
-                except Exception as e:
-                    await message.reply(f"Failed to read attachment: {e}")
-                    return
-            else:
-                await message.reply("Only `.lua` or `.txt` files are supported.")
-                return
-
-        if lua_code is None and rest:
-            code_block = re.search(r"```(?:lua|luau|txt)?\s*([\s\S]+?)```", rest)
-            if code_block:
-                lua_code = code_block.group(1).strip()
-                source_name = "code block"
-            else:
-                lua_code = rest
-                source_name = "inline"
-
-        if lua_code is None and message.reference:
-            try:
-                ref_msg = message.reference.resolved
-                if ref_msg is None:
-                    ref_msg = await message.channel.fetch_message(message.reference.message_id)
-                if ref_msg:
-                    ref_content = ref_msg.content.strip()
-                    if ref_msg.attachments:
-                        for att in ref_msg.attachments:
-                            if att.filename.endswith(".lua") or att.filename.endswith(".txt"):
-                                data = await att.read()
-                                lua_code = data.decode("utf-8", errors="replace")
-                                source_name = att.filename
-                                break
-                    if lua_code is None and ref_content:
-                        code_block = re.search(r"```(?:lua|luau|txt)?\s*([\s\S]+?)```", ref_content)
-                        if code_block:
-                            lua_code = code_block.group(1).strip()
-                            source_name = "reply"
-                        else:
-                            ref_stripped = ref_content.strip().strip("<>").strip()
-                            url_match = re.search(r"https?://\S+", ref_stripped)
-                            if url_match and url_match.group(0).rstrip(">").strip() == ref_stripped.rstrip(">").strip():
-                                url = _normalize_raw_url(ref_stripped)
-                                fetched = await _fetch_raw_url(url)
-                                if fetched is not None:
-                                    lua_code = fetched
-                                    source_name = url
-                                else:
-                                    lua_code = ref_content
-                                    source_name = "reply"
-                            else:
-                                lua_code = ref_content
-                                source_name = "reply"
-            except Exception:
-                pass
-
-        if not lua_code or not lua_code.strip():
-            embed = discord.Embed(
-                title="⚠️ No Input",
-                description=(
-                    "No script provided.\n\n"
-                    "**Usage:**\n"
-                    "• `.beautiful` with a `.lua` or `.txt` file attached\n"
-                    "• `.beautiful \\`\\`\\`your code here\\`\\`\\``\n"
-                    "• `.b <https://raw-url>`\n"
-                    "• Reply to a message with `.beautiful`"
-                ),
-                color=0xe67e22,
-            )
-            embed.set_footer(text="kenV1 | envlogger")
-            await _reply_anim(message, embed)
-            return
-
-        await process_beautiful(message, lua_code, source_name)
-        return
-
-    _is_l2_cmd = content.startswith(".l2") and (len(content) == 3 or content[3] in (" ", "\t", "\n", "\r", "`"))
-    _is_l1_cmd = content.startswith(".l") and (len(content) == 2 or content[2] in (" ", "\t", "\n", "\r", "`"))
-    if _is_l2_cmd or _is_l1_cmd:
-        rest = content[3:].strip() if _is_l2_cmd else content[2:].strip()
+    if _cmd_prefix is not None:
+        rest = content[len(_cmd_prefix):].strip()
 
         if message.author.id != OWNER_ID and _is_blacklisted(message.author.id):
             embed = discord.Embed(
@@ -5114,8 +5172,6 @@ async def on_message(message: discord.Message):
         await process_dump(message, lua_code, source_name)
         return
 
-    await bot.process_commands(message)
-
 
 import fcntl
 import socket
@@ -5171,7 +5227,7 @@ if __name__ == "__main__":
             pass
     if not TOKEN:
         print("[kenV1 | envlogger] WARNING: DISCORD_TOKEN is not set.", flush=True)
-        print("[kenV1 | envlogger] Health server active on port 3000. Add DISCORD_TOKEN to .env or Secrets to connect bot.", flush=True)
+        print("[kenV1 | envlogger] Health server active on port 3000. Enter DISCORD_TOKEN in the web console to connect bot.", flush=True)
         import signal as _sig
         import threading as _thr
         _idle_stop = _thr.Event()
