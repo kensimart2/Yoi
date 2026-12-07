@@ -275,6 +275,7 @@ const stoppedPids = new Set<number>();
 let backoffMs = MIN_BACKOFF_MS;
 let respawnTimer: ReturnType<typeof setTimeout> | null = null;
 let shuttingDown = false;
+let authErrorSeen = false;
 let botStartedMono = 0;
 let depsReady = !pythonInfo.available || (fs.existsSync(DEPS_DIR) && luneReady());
 let depsBootstrapping = false;
@@ -364,10 +365,22 @@ function consumeChildLine(line: string): void {
     runtimeState.bot_state = 'standby';
     runtimeState.token_configured = false;
     runtimeState.last_error = null;
-  } else if (lower.includes('loginfailure') || lower.includes('improper token has been passed')) {
+  } else if (
+    lower.includes('loginfailure') ||
+    lower.includes('improper token has been passed') ||
+    lower.includes('401 unauthorized')
+  ) {
+    authErrorSeen = true;
     runtimeState.bot_alive = false;
     runtimeState.bot_state = 'error';
-    runtimeState.last_error = 'Token Discord tidak valid (LoginFailure). Periksa DISCORD_TOKEN Anda.';
+    runtimeState.last_error =
+      'Token Discord tidak valid atau sudah dicabut (LoginFailure). Perbarui DISCORD_TOKEN melalui panel konfigurasi.';
+  } else if (lower.includes('privilegedintentsrequired')) {
+    authErrorSeen = true;
+    runtimeState.bot_alive = false;
+    runtimeState.bot_state = 'error';
+    runtimeState.last_error =
+      'Bot memerlukan Message Content Intent aktif di Discord Developer Portal (PrivilegedIntentsRequired).';
   }
 }
 
@@ -485,6 +498,7 @@ function spawnBotChild(): void {
 
   botProc = proc;
   botStartedMono = Date.now();
+  authErrorSeen = false;
   runtimeState.bot_enabled = true;
   runtimeState.bot_alive = false;
   runtimeState.bot_state = 'starting';
@@ -494,6 +508,7 @@ function spawnBotChild(): void {
   runtimeState.token_source = tokenMeta.source;
   runtimeState.token_preview = maskToken(tokenMeta.token);
   runtimeState.bot_user = null;
+  runtimeState.last_error = null;
 
   if (proc.pid) {
     const msg = `[supervisor] Proses bot dimulai (PID ${proc.pid}).`;
@@ -565,6 +580,21 @@ function spawnBotChild(): void {
       return;
     }
 
+    if (code === 78 || authErrorSeen) {
+      runtimeState.bot_alive = false;
+      runtimeState.bot_state = 'error';
+      if (!runtimeState.last_error) {
+        runtimeState.last_error =
+          'Token Discord tidak valid atau sudah dicabut (LoginFailure). Perbarui DISCORD_TOKEN melalui panel konfigurasi.';
+      }
+      appendLog(
+        `[supervisor] Bot berhenti karena kegagalan autentikasi/konfigurasi Discord (kode ${code ?? 78}); menunggu pembaruan DISCORD_TOKEN.`,
+        'supervisor',
+        'error',
+      );
+      return;
+    }
+
     if (Date.now() - botStartedMono > 60000) {
       backoffMs = MIN_BACKOFF_MS;
     } else {
@@ -603,6 +633,7 @@ function controlStart(actionLabel = 'Nyalakan Bot') {
   desiredEnabled = true;
   saveControlState(true);
   backoffMs = MIN_BACKOFF_MS;
+  authErrorSeen = false;
   runtimeState.bot_enabled = true;
   runtimeState.last_action = actionLabel;
   runtimeState.last_action_at = nowUtc();
@@ -624,6 +655,7 @@ function controlStart(actionLabel = 'Nyalakan Bot') {
 function controlStop(actionLabel = 'Matikan Bot') {
   desiredEnabled = false;
   saveControlState(false);
+  authErrorSeen = false;
   terminateBotChild();
   runtimeState.bot_enabled = false;
   runtimeState.bot_alive = false;
@@ -647,6 +679,7 @@ function controlRestart() {
   desiredEnabled = true;
   saveControlState(true);
   backoffMs = MIN_BACKOFF_MS;
+  authErrorSeen = false;
   runtimeState.bot_enabled = true;
   runtimeState.bot_alive = false;
   runtimeState.bot_state = pythonInfo.available && hasBotFile ? 'restarting' : 'standby';
@@ -673,6 +706,7 @@ function controlSetToken(token: string) {
   const meta = resolveTokenMetadata();
 
   backoffMs = MIN_BACKOFF_MS;
+  authErrorSeen = false;
   runtimeState.token_configured = Boolean(meta.token);
   runtimeState.token_source = meta.source;
   runtimeState.token_preview = maskToken(meta.token);

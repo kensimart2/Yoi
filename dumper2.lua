@@ -5701,6 +5701,23 @@ _createInstance = function(className, name, parent, extraProps)
     end
     if className == "Path2D" then
         local ctrlPts = {}
+        local function _markP2d(val, tol)
+            _apiRegistry._usedPath2D = true
+            if not _apiRegistry._p2dFirstClock then
+                _apiRegistry._p2dFirstClock = hostClock()
+            end
+            if _apiRegistry._p2dCalibrate and hostType(val) == "number" and val == val and val ~= 0 and val ~= 1 and val ~= -1 then
+                local w = _apiRegistry._p2dWatch
+                if not w then
+                    w = {}
+                    _apiRegistry._p2dWatch = w
+                end
+                local cur = w[val]
+                if not cur or tol > cur then
+                    w[val] = tol
+                end
+            end
+        end
         setDef("Closed", false)
         setDef("Thickness", 1)
         setDef("Visible", true)
@@ -5708,6 +5725,10 @@ _createInstance = function(className, name, parent, extraProps)
         setDef("Color3", _Color3.new(1, 1, 1))
         setDef("Transparency", 0)
         setDef("SetControlPoints", function(_, pts)
+            _apiRegistry._usedPath2D = true
+            if not _apiRegistry._p2dFirstClock then
+                _apiRegistry._p2dFirstClock = hostClock()
+            end
             ctrlPts = {}
             if hostType(pts) == "table" then
                 for i, v in hostIpairs(pts) do ctrlPts[i] = v end
@@ -5906,6 +5927,7 @@ _createInstance = function(className, name, parent, extraProps)
         end
         setDef("GetLength", function(selfObj)
             local _, totalLen = computeSamples(selfObj)
+            _markP2d(totalLen, math.max(0.08, 0.035 * math.abs(totalLen)))
             return totalLen
         end)
         setDef("GetBoundingRect", function(selfObj)
@@ -5934,7 +5956,10 @@ _createInstance = function(className, name, parent, extraProps)
             local s = math.min(segs, math.floor(scaled) + 1)
             local lt = f32(scaled - (s - 1))
             local x, y = evalSegF32(ctrlPts[s], ctrlPts[(s % #ctrlPts) + 1], lt, w, h)
-            return _UDim2.new(x / w, 0, y / h, 0)
+            local sx, sy = x / w, y / h
+            _markP2d(sx, 0.025)
+            _markP2d(sy, 0.025)
+            return _UDim2.new(sx, 0, sy, 0)
         end
         setDef("Sample", samplePos)
         setDef("GetPositionOnCurve", samplePos)
@@ -6002,7 +6027,10 @@ _createInstance = function(className, name, parent, extraProps)
         end
         setDef("GetPositionOnCurveArcLength", function(selfObj, t)
             local x, y, _, _, w, h = evalArcLength(selfObj, t)
-            return _UDim2.new(x / w, 0, y / h, 0)
+            local sx, sy = x / w, y / h
+            _markP2d(sx, 0.025)
+            _markP2d(sy, 0.025)
+            return _UDim2.new(sx, 0, sy, 0)
         end)
         setDef("GetTangentOnCurve", function(selfObj, t)
             local u = math.clamp(hostTonumber(t) or 0, 0, 1)
@@ -6015,12 +6043,18 @@ _createInstance = function(className, name, parent, extraProps)
                 local s = math.min(segs, math.floor(scaled) + 1)
                 local lt = f32(scaled - (s - 1))
                 local _, _, dx, dy = evalSegF32(ctrlPts[s], ctrlPts[(s % #ctrlPts) + 1], lt, w, h)
+                _markP2d(dx, math.max(0.08, 0.035 * math.abs(dx)))
+                _markP2d(dy, math.max(0.08, 0.035 * math.abs(dy)))
+                _markP2d((dx * dx + dy * dy) ^ 0.5, math.max(0.08, 0.035 * ((dx * dx + dy * dy) ^ 0.5)))
                 return _Vector2.new(dx, dy)
             end
             return _Vector2.new(1, 0)
         end)
         setDef("GetTangentOnCurveArcLength", function(selfObj, t)
             local _, _, dx, dy = evalArcLength(selfObj, t)
+            _markP2d(dx, math.max(0.08, 0.035 * math.abs(dx)))
+            _markP2d(dy, math.max(0.08, 0.035 * math.abs(dy)))
+            _markP2d((dx * dx + dy * dy) ^ 0.5, math.max(0.08, 0.035 * ((dx * dx + dy * dy) ^ 0.5)))
             return _Vector2.new(dx, dy)
         end)
     elseif className == "RotationCurve" then
@@ -10847,6 +10881,300 @@ local function _makeSandboxEnv()
         return _walk(src, {})
     end
 
+    local function _d2LoopTick()
+        local n = (_apiRegistry._loopCount or 0) + 1
+        _apiRegistry._loopCount = n
+        if (n % 65536) == 0 then
+            local now = hostClock()
+            local elapsed = now - (_apiRegistry._passStartClock or _startClock)
+            local p2dSpin = (not _apiRegistry._p2dCalibrate) and _apiRegistry._p2dFirstClock and _capturedCount <= 16 and (now - _apiRegistry._p2dFirstClock) > 2.5
+            local limit = _apiRegistry._p2dCalibrate and 20 or 10
+            if p2dSpin or elapsed > limit then
+                _apiRegistry._loopBudgetHit = true
+                hostError("script timeout: maximum execution time exceeded", 0)
+            end
+        end
+    end
+    local function _isCloseP2d(a, b)
+        if hostType(a) ~= "number" or hostType(b) ~= "number" then return false end
+        if a == b then return false end
+        local w = _apiRegistry._p2dWatch
+        if not w then return false end
+        local ta = w[a]
+        local tb = w[b]
+        if not ta and not tb then return false end
+        local other = ta and b or a
+        if other == 0 or other == 1 or other == -1 then return false end
+        local tol = ta or tb
+        if ta and tb and tb > tol then tol = tb end
+        return math.abs(a - b) <= tol
+    end
+    local function _d2Tget(t, k)
+        if hostType(t) ~= "table" then return t[k] end
+        local v = t[k]
+        if v == nil and _apiRegistry._p2dCalibrate and _apiRegistry._usedPath2D and hostType(k) == "number" and k == k and hostGetmetatable(t) == nil then
+            local w = _apiRegistry._p2dWatch
+            if w then
+                local cnt, minK, maxK = 0, math.huge, -math.huge
+                local allBool, allSame = true, true
+                local firstVal = nil
+                for tk, tv in hostPairs(t) do
+                    if hostType(tk) ~= "number" or (tk % 1 ~= 0) then cnt = 999; break end
+                    if tv ~= true then allBool = false end
+                    if firstVal == nil then firstVal = tv elseif tv ~= firstVal then allSame = false end
+                    if tv == false then allSame = false end
+                    cnt = cnt + 1
+                    if tk < minK then minK = tk end
+                    if tk > maxK then maxK = tk end
+                    if cnt > 25 then break end
+                end
+                if cnt >= 1 and cnt <= 25 and (maxK - minK) <= 30 and (allBool or (allSame and (minK < 0 or minK > 5))) then
+                    for _, scale in hostIpairs({ 1, 10, 100, 1000, 10000 }) do
+                        for pval, ptol in hostPairs(w) do
+                            local scaledVal = pval * scale
+                            if math.abs(k - scaledVal) <= 2.0 then
+                                local maxDiff = math.max(3, ptol * scale)
+                                for tk, tv in hostPairs(t) do
+                                    if math.abs(tk - scaledVal) <= maxDiff then
+                                        return tv
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return v
+    end
+    local function _d2Sub(a, b)
+        if _isCloseP2d(a, b) then return 0 end
+        return a - b
+    end
+    local function _d2Lt(a, b)
+        if _isCloseP2d(a, b) then return false end
+        return a < b
+    end
+    local function _d2Gt(a, b)
+        if _isCloseP2d(a, b) then return false end
+        return a > b
+    end
+    local function _d2Le(a, b)
+        if _isCloseP2d(a, b) then return true end
+        return a <= b
+    end
+    local function _d2Ge(a, b)
+        if _isCloseP2d(a, b) then return true end
+        return a >= b
+    end
+    local function _instrumentDenseVm(src, withCmp)
+        local n = #src
+        local out = {}
+        local pos = 1
+        local prevNonWs = ""
+        local parenDepth = 0
+        local awaitWhileDepth = nil
+        local kw = {
+            ["and"]=true, ["break"]=true, ["do"]=true, ["else"]=true, ["elseif"]=true,
+            ["end"]=true, ["false"]=true, ["for"]=true, ["function"]=true, ["if"]=true,
+            ["in"]=true, ["local"]=true, ["nil"]=true, ["not"]=true, ["or"]=true,
+            ["repeat"]=true, ["return"]=true, ["then"]=true, ["true"]=true, ["until"]=true,
+            ["while"]=true, ["continue"]=true,
+        }
+        local function skStr(i)
+            local c = src:sub(i, i)
+            if c == '"' or c == "'" then
+                i = i + 1
+                while i <= n do
+                    local ch = src:sub(i, i)
+                    if ch == "\\" then i = i + 2
+                    elseif ch == c then return i + 1
+                    else i = i + 1 end
+                end
+                return i
+            end
+            local eq = src:match("^%[(=*)%[", i)
+            if eq then
+                local cl = "]" .. eq .. "]"
+                local e = src:find(cl, i + 2 + #eq, true)
+                return e and (e + #cl) or (n + 1)
+            end
+            return i + 1
+        end
+        local function scanBrackets(i)
+            if src:sub(i, i) ~= "[" then return nil end
+            local d = 0
+            while i <= n do
+                local ch = src:sub(i, i)
+                if ch == '"' or ch == "'" then
+                    i = skStr(i)
+                elseif ch == "[" then
+                    if src:match("^%[=*%[", i) then
+                        i = skStr(i)
+                    else
+                        d = d + 1
+                        i = i + 1
+                    end
+                elseif ch == "]" then
+                    d = d - 1
+                    i = i + 1
+                    if d == 0 then return i end
+                else
+                    i = i + 1
+                end
+            end
+            return nil
+        end
+        local badPrevSub = { ["."]=true, [":"]=true, ["not"]=true, ["#"]=true, ["-"]=true, ["+"]=true, ["*"]=true, ["/"]=true, ["//"]=true, ["%"]=true, ["^"]=true, [".."]=true }
+        local badPrevCmp = { ["."]=true, [":"]=true, ["not"]=true, ["#"]=true, ["-"]=true, ["+"]=true, ["*"]=true, ["/"]=true, ["//"]=true, ["%"]=true, ["^"]=true, [".."]=true, ["<"]=true, [">"]=true, ["<="]=true, [">="]=true, ["~="]=true, ["=="]=true }
+        local badNextSub = { ["("]=true, ["["]=true, ["."]=true, [":"]=true, ["*"]=true, ["/"]=true, ["//"]=true, ["%"]=true, ["^"]=true, [".."]=true }
+        local badNextCmp = { ["("]=true, ["["]=true, ["."]=true, [":"]=true, ["*"]=true, ["/"]=true, ["//"]=true, ["%"]=true, ["^"]=true, ["+"]=true, ["-"]=true, [".."]=true, ["<"]=true, [">"]=true, ["<="]=true, [">="]=true, ["~="]=true, ["=="]=true }
+        local safeTgetPrev = { ["="]=true, ["("]=true, ["return"]=true, ["not"]=true, ["and"]=true, ["or"]=true, ["if"]=true, ["elseif"]=true }
+        local opFns = { ["<="]="__d2_le", [">="]="__d2_ge", ["<"]="__d2_lt", [">"]="__d2_gt", ["-"]="__d2_sub" }
+        while pos <= n do
+            local nxt = src:find("[\"'%-%[%(%)%a_]", pos)
+            if not nxt then
+                out[#out + 1] = src:sub(pos)
+                break
+            end
+            if nxt > pos then
+                local chunk = src:sub(pos, nxt - 1)
+                out[#out + 1] = chunk
+                local trimmed = chunk:match("([^%s]+)%s*$")
+                if trimmed then
+                    local two = trimmed:sub(-2)
+                    if two == ".." or two == "==" or two == "~=" or two == "<=" or two == ">=" or two == "//" then
+                        prevNonWs = two
+                    else
+                        prevNonWs = trimmed:sub(-1)
+                    end
+                end
+                pos = nxt
+            end
+            local c = src:sub(pos, pos)
+            if c == "-" and src:sub(pos + 1, pos + 1) == "-" then
+                local ep
+                if src:match("^%-%-%[=*%[", pos) then ep = skStr(pos + 2)
+                else local e = src:find("\n", pos, true); ep = (e and (e + 1)) or (n + 1) end
+                out[#out + 1] = src:sub(pos, ep - 1)
+                pos = ep
+            elseif c == '"' or c == "'" or (c == "[" and src:match("^%[=*%[", pos)) then
+                local ep = skStr(pos)
+                out[#out + 1] = src:sub(pos, ep - 1)
+                pos = ep
+                prevNonWs = "str"
+            elseif c == "(" then
+                parenDepth = parenDepth + 1
+                out[#out + 1] = c
+                prevNonWs = c
+                pos = pos + 1
+            elseif c == ")" then
+                if parenDepth > 0 then parenDepth = parenDepth - 1 end
+                out[#out + 1] = c
+                prevNonWs = c
+                pos = pos + 1
+            elseif c:match("[%a_]") then
+                local w = src:match("^([%a_][%w_]*)", pos)
+                local we = pos + #w
+                local isMember = (prevNonWs == "." or prevNonWs == ":")
+                local replaced = false
+                if not isMember then
+                    if w == "repeat" then
+                        out[#out + 1] = "repeat __d2t();"
+                        prevNonWs = ";"
+                        pos = we
+                        replaced = true
+                    elseif w == "while" then
+                        awaitWhileDepth = parenDepth
+                        out[#out + 1] = w
+                        prevNonWs = w
+                        pos = we
+                        replaced = true
+                    elseif w == "function" then
+                        awaitWhileDepth = nil
+                    elseif w == "do" and awaitWhileDepth == parenDepth then
+                        awaitWhileDepth = nil
+                        out[#out + 1] = "do __d2t();"
+                        prevNonWs = ";"
+                        pos = we
+                        replaced = true
+                    elseif withCmp and not kw[w] then
+                        local k1 = we
+                        while k1 <= n and src:sub(k1, k1):match("%s") do k1 = k1 + 1 end
+                        local end1 = scanBrackets(k1)
+                        if end1 then
+                            local k1b = end1
+                            while k1b <= n and src:sub(k1b, k1b):match("%s") do k1b = k1b + 1 end
+                            local endT2 = scanBrackets(k1b)
+                            if endT2 and (safeTgetPrev[prevNonWs] or (prevNonWs == "," and parenDepth > 0)) then
+                                local innerKey = src:sub(k1b + 1, endT2 - 2)
+                                if innerKey:find("[%a_]") then
+                                    local ka = endT2
+                                    while ka <= n and src:sub(ka, ka):match("%s") do ka = ka + 1 end
+                                    local n2 = src:sub(ka, ka + 1)
+                                    local n1 = src:sub(ka, ka)
+                                    if not (n1 == "=" and n2 ~= "==") and n1 ~= "[" and n1 ~= ":" and n1 ~= "." then
+                                        out[#out + 1] = "__d2_tget(" .. src:sub(pos, end1 - 1) .. "," .. innerKey .. ")"
+                                        prevNonWs = ")"
+                                        pos = endT2
+                                        replaced = true
+                                    end
+                                end
+                            end
+                            if not replaced then
+                                local ko = end1
+                                while ko <= n and src:sub(ko, ko):match("%s") do ko = ko + 1 end
+                                local op2c = src:sub(ko, ko + 1)
+                                local op1c = src:sub(ko, ko)
+                                local op, opLen
+                                if (op2c == "<=" or op2c == ">=") and not badPrevCmp[prevNonWs] then
+                                    op, opLen = op2c, 2
+                                elseif (op1c == "<" or op1c == ">") and op2c ~= "<<" and op2c ~= ">>" and not badPrevCmp[prevNonWs] then
+                                    op, opLen = op1c, 1
+                                elseif op1c == "-" and op2c ~= "--" and op2c ~= "-=" and not badPrevSub[prevNonWs] then
+                                    op, opLen = "-", 1
+                                end
+                                if op then
+                                    local k2 = ko + opLen
+                                    while k2 <= n and src:sub(k2, k2):match("%s") do k2 = k2 + 1 end
+                                    local w2 = src:match("^([%a_][%w_]*)", k2)
+                                    if w2 and not kw[w2] then
+                                        local k2b = k2 + #w2
+                                        while k2b <= n and src:sub(k2b, k2b):match("%s") do k2b = k2b + 1 end
+                                        local end2 = scanBrackets(k2b)
+                                        if end2 then
+                                            local ka = end2
+                                            while ka <= n and src:sub(ka, ka):match("%s") do ka = ka + 1 end
+                                            local n2 = src:sub(ka, ka + 1)
+                                            local n1 = src:sub(ka, ka)
+                                            local bNext = (op == "-") and badNextSub or badNextCmp
+                                            if not bNext[n1] and not bNext[n2] then
+                                                out[#out + 1] = opFns[op] .. "(" .. src:sub(pos, end1 - 1) .. "," .. src:sub(k2, end2 - 1) .. ")"
+                                                prevNonWs = ")"
+                                                pos = end2
+                                                replaced = true
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if not replaced then
+                    out[#out + 1] = w
+                    prevNonWs = w
+                    pos = we
+                end
+            else
+                out[#out + 1] = c
+                prevNonWs = c
+                pos = pos + 1
+            end
+        end
+        return table.concat(out)
+    end
+
     env.loadstring = function(src, chunkName, _mode, customEnv)
         if hostType(src) ~= "string" then
             hostError("invalid argument #1 to 'loadstring' (string expected, got " .. _sandboxType(src) .. ")", 2)
@@ -10855,10 +11183,30 @@ local function _makeSandboxEnv()
             hostError("[string \"loadstring\"]:1: syntax error: unexpected symbol near '<eof>'", 2)
         end
         local denseStage = _isDenseObfuscatedStage(src)
+        if denseStage then
+            _apiRegistry._sawDenseStage = true
+        end
         local prepared = _instrumentHookables(src)
-        local fn, loadErr = hostLoad(prepared, chunkName or "loadstring", "t", hostType(customEnv) == "table" and customEnv or env)
+        local targetEnv = hostType(customEnv) == "table" and customEnv or env
+        local fn, loadErr
+        if denseStage then
+            local instSrc = _instrumentDenseVm(prepared, _apiRegistry._p2dCalibrate == true)
+            local wrappedFactorySrc = "local __d2t,__d2_sub,__d2_lt,__d2_le,__d2_gt,__d2_ge,__d2_tget=...;return function(...)\n" .. instSrc .. "\nend"
+            local factoryFn, fErr = hostLoad(wrappedFactorySrc, chunkName or "loadstring", "t", targetEnv)
+            if factoryFn then
+                local okFac, builtFn = hostPcall(factoryFn, _d2LoopTick, _d2Sub, _d2Lt, _d2Le, _d2Gt, _d2Ge, _d2Tget)
+                if okFac and hostType(builtFn) == "function" then
+                    fn = builtFn
+                end
+            else
+                loadErr = fErr
+            end
+        end
+        if not fn then
+            fn, loadErr = hostLoad(prepared, chunkName or "loadstring", "t", targetEnv)
+        end
         if not fn and prepared ~= src then
-            fn, loadErr = hostLoad(src, chunkName or "loadstring", "t", hostType(customEnv) == "table" and customEnv or env)
+            fn, loadErr = hostLoad(src, chunkName or "loadstring", "t", targetEnv)
         end
         if not fn then
             return nil, loadErr
@@ -11171,6 +11519,31 @@ local function _executeMain()
         end
     end
 
+    local function _hasPayloadSignals()
+        for li = 1, _capturedCount do
+            local ln = _capturedLines[li]
+            if hostType(ln) == "string" then
+                if ln:find("loadstring", 1, true)
+                    or ln:find("HttpGet", 1, true)
+                    or ln:find("HttpPost", 1, true)
+                    or ln:find("request(", 1, true)
+                    or ln:match("^print%(")
+                    or ln:match("^warn%(") then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    _apiRegistry._sawDenseStage = false
+    _apiRegistry._usedPath2D = false
+    _apiRegistry._p2dFirstClock = nil
+    _apiRegistry._loopBudgetHit = false
+    _apiRegistry._loopCount = 0
+    _apiRegistry._p2dCalibrate = false
+    _apiRegistry._p2dWatch = {}
+    _apiRegistry._passStartClock = hostClock()
     _apiRegistry._active = true
     local ok, runErr = _runFrame1(_callWithCapture(mainFn))
     _apiRegistry._active = false
@@ -11204,6 +11577,53 @@ local function _executeMain()
             _apiRegistry._active = true
             ok, runErr = _runFrame1(_callWithCapture(retryFn))
             _apiRegistry._active = false
+        end
+    end
+    if _apiRegistry._sawDenseStage and _apiRegistry._usedPath2D and not _apiRegistry._p2dCalibrate
+        and (not ok or _apiRegistry._loopBudgetHit or (_capturedCount <= 16 and not _hasPayloadSignals() and (not _retPack or _retPack.n == 0))) then
+        local _savedLines = _capturedLines
+        local _savedCount = _capturedCount
+        _capturedLines = {}
+        _capturedCount = 0
+        _seenStageHash = {}
+        _stageDepth = 0
+        _apiCallCounts = {}
+        _apiRegistry._varCounts = {}
+        _apiRegistry._propCounts = {}
+        _apiRegistry._varNames = hostSetmetatable({}, { __mode = "k" })
+        _apiRegistry._userCreated = hostSetmetatable({}, { __mode = "k" })
+        if _workspace then _apiRegistry._varNames[_workspace] = "workspace" end
+        _apiRegistry._p2dCalibrate = true
+        _apiRegistry._p2dFirstClock = nil
+        _apiRegistry._p2dWatch = {}
+        _apiRegistry._loopBudgetHit = false
+        _apiRegistry._loopCount = 0
+        _apiRegistry._passStartClock = hostClock()
+        _sandboxEnv = _makeSandboxEnv()
+        local _instCal = _sandboxEnv._instrumentHookables
+        _sandboxEnv._instrumentHookables = nil
+        local _prepCal = _instCal and _instCal(SOURCE_CODE) or SOURCE_CODE
+        local calFn = hostLoad(_prepCal, "=Script", "t", _sandboxEnv)
+        if not calFn and _prepCal ~= SOURCE_CODE then
+            calFn = hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
+        end
+        if calFn then
+            _mainChunks[calFn] = true
+            _retPack = nil
+            _apiRegistry._active = true
+            local calOk, calErr = _runFrame1(_callWithCapture(calFn))
+            _apiRegistry._active = false
+            if _capturedCount > _savedCount or (calOk and not ok) then
+                ok, runErr = calOk, calErr
+            elseif _capturedCount == 0 and _savedCount > 0 then
+                _capturedLines = _savedLines
+                _capturedCount = _savedCount
+            else
+                ok, runErr = calOk, calErr
+            end
+        else
+            _capturedLines = _savedLines
+            _capturedCount = _savedCount
         end
     end
     if not ok then

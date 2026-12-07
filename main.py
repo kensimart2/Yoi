@@ -290,6 +290,8 @@ class BotSupervisor:
         self._reader_thread: threading.Thread | None = None
         self._stopped_pids: set[int] = set()
         self._backoff = MIN_BACKOFF
+        self._auth_error_seen = False
+        self._auth_paused = False
 
     def _log(self, message: str, source: str = "supervisor", level: str = "info") -> None:
         print(message, flush=True)
@@ -355,11 +357,21 @@ class BotSupervisor:
                 token_configured=False,
                 last_error=None,
             )
-        elif "loginfailure" in lower or "improper token has been passed" in lower:
+        elif "loginfailure" in lower or "improper token has been passed" in lower or "401 unauthorized" in lower:
+            with self._lock:
+                self._auth_error_seen = True
             self._ka.set_bot_alive(False)
             self._ka.update_bot_state(
                 bot_state="error",
-                last_error="Token Discord tidak valid (LoginFailure). Periksa DISCORD_TOKEN Anda.",
+                last_error="Token Discord tidak valid atau sudah dicabut (LoginFailure). Perbarui DISCORD_TOKEN melalui panel konfigurasi.",
+            )
+        elif "privilegedintentsrequired" in lower:
+            with self._lock:
+                self._auth_error_seen = True
+            self._ka.set_bot_alive(False)
+            self._ka.update_bot_state(
+                bot_state="error",
+                last_error="Bot memerlukan Message Content Intent aktif di Discord Developer Portal (PrivilegedIntentsRequired).",
             )
 
     def _spawn_child_locked(self) -> subprocess.Popen[str]:
@@ -382,6 +394,8 @@ class BotSupervisor:
             bufsize=1,
         )
         self._proc = proc
+        self._auth_error_seen = False
+        self._auth_paused = False
         self._ka.set_bot_alive(False)
         self._ka.update_bot_state(
             bot_enabled=True,
@@ -392,6 +406,7 @@ class BotSupervisor:
             token_source=token_source,
             token_preview=self._ka.mask_token(eff_token),
             bot_user=None,
+            last_error=None,
         )
 
         def _reader() -> None:
@@ -432,6 +447,8 @@ class BotSupervisor:
             self._desired_enabled = True
             self._save_state_locked()
             self._restart_requested = True
+            self._auth_error_seen = False
+            self._auth_paused = False
             self._restart_count += 1
             self._backoff = MIN_BACKOFF
             self._ka.set_bot_alive(False)
@@ -456,6 +473,8 @@ class BotSupervisor:
         eff_token, token_source = resolve_token_metadata()
         with self._lock:
             self._backoff = MIN_BACKOFF
+            self._auth_error_seen = False
+            self._auth_paused = False
             action_label = "Simpan DISCORD_TOKEN" if cleaned else "Hapus DISCORD_TOKEN (.env)"
             self._ka.update_bot_state(
                 token_configured=bool(eff_token),
@@ -490,6 +509,8 @@ class BotSupervisor:
         self._desired_enabled = True
         self._save_state_locked()
         self._backoff = MIN_BACKOFF
+        self._auth_error_seen = False
+        self._auth_paused = False
         self._ka.update_bot_state(
             bot_enabled=True,
             last_action=action_label,
@@ -506,6 +527,8 @@ class BotSupervisor:
         self._desired_enabled = False
         self._save_state_locked()
         self._restart_requested = False
+        self._auth_error_seen = False
+        self._auth_paused = False
         self._terminate_child_locked()
         self._ka.set_bot_alive(False)
         self._ka.update_bot_state(
@@ -539,6 +562,7 @@ class BotSupervisor:
         while not self._shutdown.is_set():
             with self._lock:
                 enabled = self._desired_enabled
+                paused = self._auth_paused
                 proc = self._proc
                 self._restart_requested = False
 
@@ -549,9 +573,14 @@ class BotSupervisor:
                 self._wake.clear()
                 continue
 
+            if paused:
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
+
             if proc is None or proc.poll() is not None:
                 with self._lock:
-                    if not self._desired_enabled or self._shutdown.is_set():
+                    if not self._desired_enabled or self._auth_paused or self._shutdown.is_set():
                         continue
                     started_at = time.monotonic()
                     proc = self._spawn_child_locked()
@@ -588,6 +617,19 @@ class BotSupervisor:
                 self._proc = None
                 self._ka.set_bot_alive(False)
                 self._ka.update_bot_state(bot_pid=None, bot_started_at=None, bot_user=None)
+                if exit_code == 78 or self._auth_error_seen:
+                    self._auth_paused = True
+                    cur_status = self._ka._status_payload()
+                    err_msg = cur_status.get("last_error") or (
+                        "Token Discord tidak valid atau sudah dicabut (LoginFailure). Perbarui DISCORD_TOKEN melalui panel konfigurasi."
+                    )
+                    self._ka.update_bot_state(bot_state="error", last_error=err_msg)
+                    self._log(
+                        f"[supervisor] Bot berhenti karena kegagalan autentikasi/konfigurasi Discord (kode {exit_code}); menunggu pembaruan DISCORD_TOKEN.",
+                        source="supervisor",
+                        level="error",
+                    )
+                    continue
                 if exit_code == 99:
                     self._log("[supervisor] Bot mendeteksi instance lain pada gateway (kode 99). Menunggu tindakan pengguna.", source="supervisor", level="error")
                     self._desired_enabled = False

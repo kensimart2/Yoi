@@ -60,6 +60,8 @@ def _load_local_env_fallback() -> None:
 
 _load_local_env_fallback()
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+if TOKEN.startswith("Bot "):
+    TOKEN = TOKEN[4:].strip()
 PREFIX = "."
 _DEOBF_API_URL = os.environ.get("DEOBF_API_URL", "").strip()
 _DEOBF_API_KEY = os.environ.get("DEOBF_API_KEY", "").strip()
@@ -5237,4 +5239,27 @@ if __name__ == "__main__":
             _idle_stop.wait(60)
         sys.exit(0)
 
-    bot.run(TOKEN)
+    try:
+        bot.run(TOKEN)
+    except discord.LoginFailure:
+        print(
+            "[kenV1 | envlogger] ERROR: LoginFailure - Token Discord tidak valid atau sudah dicabut (401 Unauthorized). Perbarui DISCORD_TOKEN melalui web console.",
+            flush=True,
+        )
+        sys.exit(78)
+    except discord.PrivilegedIntentsRequired:
+        print(
+            "[kenV1 | envlogger] ERROR: PrivilegedIntentsRequired - Aktifkan Message Content Intent di Discord Developer Portal.",
+            flush=True,
+        )
+        sys.exit(78)
+    except discord.HTTPException as _http_exc:
+        _status_code = getattr(_http_exc, "status", None)
+        if _status_code in (401, 403):
+            print(
+                f"[kenV1 | envlogger] ERROR: LoginFailure - Discord HTTP {_status_code} saat login. Perbarui DISCORD_TOKEN melalui web console.",
+                flush=True,
+            )
+            sys.exit(78)
+        print(f"[kenV1 | envlogger] ERROR: Discord HTTPException ({_status_code}): {_http_exc}", flush=True)
+        sys.exit(1)
