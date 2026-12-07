@@ -1,0 +1,420 @@
+--this file Is was deobfuscated by Montaser 
+--wynfscate anti tamper
+local MODULUS_MUL = 48271
+local MODULUS_ADD = 81
+local BYTE_RANGE = 256
+local FINGERPRINT_MUL = 131
+
+local function decryptString(index)
+  local pos = 1
+  local state = seed
+  for _ = 1, index do
+    local len = xor(string.byte(blob, pos), state % BYTE_RANGE)
+    state = (state * MODULUS_MUL + MODULUS_ADD) % MODULUS
+    for _ = 1, len do
+      state = (state * MODULUS_MUL + MODULUS_ADD) % MODULUS
+    end
+    pos = pos + 1 + len
+  end
+  local len = xor(string.byte(blob, pos), state % BYTE_RANGE)
+  state = (state * MODULUS_MUL + MODULUS_ADD) % MODULUS
+  local chars = {}
+  for i = 1, len do
+    chars[i] = string.char(xor(string.byte(blob, pos + i), state % BYTE_RANGE))
+    state = (state * MODULUS_MUL + MODULUS_ADD) % MODULUS
+  end
+  return table.concat(chars)
+end
+
+local baseEnv = (getfenv and getfenv()) or (getfenv and getfenv(0)) or {}
+local globalEnv = (getfenv and getfenv(0)) or baseEnv
+local exportEnv = (setmetatable and setmetatable({}, { __index = baseEnv })) or baseEnv
+local rawgetFn = baseEnv["rawget"] or rawget
+
+local function rawLookup(tbl, key)
+  local value = rawgetFn and rawgetFn(tbl, key) or nil
+  if value ~= nil then return value end
+  return tbl[key]
+end
+
+local function lookup(tbl, key)
+  local value = rawLookup(tbl, key)
+  if value ~= nil then return value end
+  if globalEnv and globalEnv ~= tbl then
+    value = rawLookup(globalEnv, key)
+    if value ~= nil then return value end
+  end
+  return nil
+end
+
+local function exportBuiltin(name, value)
+  if value ~= nil then exportEnv[name] = value end
+end
+
+for _, name in ipairs({
+  "rawget", "pcall", "string", "print", "getmetatable", "getfenv", "getgenv",
+  "ipairs", "debug", "rawlen", "task", "error", "math", "tonumber", "bit32",
+  "_ENV", "restorefunction", "next", "pairs", "os", "type", "tostring",
+  "unpack", "appendfile", "select", "coroutine", "assert", "rawset",
+  "setmetatable", "xpcall", "rawequal", "typeof", "setfenv", "writefile",
+  "getgc", "table",
+}) do
+  exportBuiltin(name, lookup(baseEnv, name))
+end
+
+local seedNoise = (112 * 9786 + 134 * 2337 - 1363428) % noiseModulus
+seed = (seed + seedNoise) % MODULUS
+
+local isFunction = type(pcall)
+local isTable = type({})
+local isString = type("")
+local isNumber = type(0)
+
+local basicChecksPassed = 0
+local fingerprint = 0
+
+local function record(passed, valueIfPassed, valueIfFailed)
+  fingerprint = (fingerprint * FINGERPRINT_MUL + (passed and valueIfPassed or valueIfFailed)) % MODULUS
+end
+
+local gameIsUserdata = game ~= nil and type(game) ~= isTable
+if gameIsUserdata then basicChecksPassed = basicChecksPassed + 1 end
+record(gameIsUserdata, 43, 61)
+
+local envIsSeparateFromG = getfenv and globalEnv and type(globalEnv) == isTable and (_G == nil or globalEnv ~= _G)
+if envIsSeparateFromG then basicChecksPassed = basicChecksPassed + 1 end
+record(envIsSeparateFromG, 17, 29)
+
+local instanceNew = (Instance ~= nil and Instance.new) or nil
+local instanceNewIsFunction = instanceNew ~= nil and type(instanceNew) == isFunction
+if instanceNewIsFunction then basicChecksPassed = basicChecksPassed + 1 end
+record(instanceNewIsFunction, 97, 101)
+
+local keyAdjust = 3 - basicChecksPassed
+seed = (seed - seedNoise) % MODULUS
+keyAdjust = (keyAdjust + keyAdjust * (fingerprint + 1)) % MODULUS
+tamperCount = tamperCount + keyAdjust
+
+if keyAdjust == 0 then
+  local playersServiceOk = false
+  if game ~= nil then
+    local getService = game["GetService"]
+    if type(getService) == isFunction then
+      local ok, players = pcall(getService, game, "Players")
+      if ok and players and type(players) == type(game) then
+        playersServiceOk = true
+      end
+    end
+  end
+  if not playersServiceOk then
+    keyAdjust = (keyAdjust + (fingerprint + 1)) % MODULUS
+    tamperCount = tamperCount + 1
+  end
+  record(playersServiceOk, 11, 19)
+end
+
+do
+  local oddities = 0
+  local debugLib = (debug and type(debug) == isTable) and debug or nil
+  local debugInfo = debugLib and debugLib.info
+  local debugTraceback = debugLib and debugLib.traceback
+
+  if debugInfo and type(debugInfo) ~= isFunction then oddities = oddities + 1 end
+  if debugTraceback and type(debugTraceback) ~= isFunction then oddities = oddities + 1 end
+  if getfenv and type(getfenv) ~= isFunction then oddities = oddities + 1 end
+
+  local ok, errorMessage = pcall(rawget)
+  if ok then
+    oddities = oddities + 1
+  elseif type(errorMessage) == isString then
+    if not string.match(errorMessage, "^[^:]+:%d+:") then oddities = oddities + 1 end
+  else
+    oddities = oddities + 1
+  end
+
+  if oddities > 0 then
+    tamperCount = tamperCount + oddities
+    keyAdjust = (keyAdjust + oddities * (fingerprint + 6)) % MODULUS
+  end
+end
+
+do
+  local nonNativeEvidence = 0
+  local weakEvidence = 0
+  local nativeEvidence = 0
+  local decisiveFailure = false
+  local stackDepth = 0
+  local maxStackDepth = 11
+
+  local debugLib = (debug and type(debug) == isTable) and debug or nil
+  local debugInfo = debugLib and debugLib.info
+  local debugTraceback = debugLib and debugLib.traceback
+  local stringMatch = (string and type(string) == isTable) and string.match or nil
+
+  if debugInfo and debugTraceback and stringMatch then
+    local function expectBuiltin(fn)
+      local ok, source = pcall(function() return debugInfo(fn, "s") end)
+      if ok and source == "[C]" then
+        nativeEvidence = nativeEvidence + 1
+      else
+        nonNativeEvidence = nonNativeEvidence + 1
+      end
+    end
+    expectBuiltin(debugInfo)
+    expectBuiltin(debugTraceback)
+    expectBuiltin(pcall)
+    expectBuiltin(stringMatch)
+
+    local luaFunction = function() return 1 end
+    local ok, line = pcall(function() return debugInfo(luaFunction, "l") end)
+    if ok and type(line) == isNumber then
+      nativeEvidence = nativeEvidence + 1
+    else
+      weakEvidence = weakEvidence + 1
+    end
+
+    local rawgetOk, rawgetError = pcall(rawget)
+    if rawgetOk then
+      nonNativeEvidence = nonNativeEvidence + 1
+    elseif type(rawgetError) == isString then
+      if stringMatch(rawgetError, "^[^:]+:%d+:") then
+        nonNativeEvidence = nonNativeEvidence + 1
+      end
+      if stringMatch(rawgetError, "missing argument") or stringMatch(rawgetError, "bad argument") then
+        nativeEvidence = nativeEvidence + 1
+      else
+        nonNativeEvidence = nonNativeEvidence + 1
+      end
+    else
+      nonNativeEvidence = nonNativeEvidence + 1
+    end
+
+    local function expectMatch(subject, pattern, expected)
+      local ok, result = pcall(function() return stringMatch(subject, pattern) end)
+      if ok and result == expected then
+        nativeEvidence = nativeEvidence + 1
+      else
+        nonNativeEvidence = nonNativeEvidence + 1
+      end
+    end
+    expectMatch("pu5vq:299:v0on2p", "^[^:]+:(%d+):", "299")
+    expectMatch("epzou:-37:v0on2p", ".*:%s*(%-%d+):%s", "-37")
+    expectMatch("dwz66:v0on2p", "^[^:]+:([a-z0-9]+)$", "v0on2p")
+    expectMatch("dwz66:v0on2p", "^__no_match__$", nil)
+
+    local sample = "pu5vq:299:v0on2p"
+    local manualLineNumber = nil
+    local firstColon = string.find(sample, ":", 1, true)
+    if firstColon then
+      local secondColon = string.find(sample, ":", firstColon + 1, true)
+      if secondColon then
+        manualLineNumber = string.sub(sample, firstColon + 1, secondColon - 1)
+      end
+    end
+    if manualLineNumber == "299" then
+      nativeEvidence = nativeEvidence + 1
+    else
+      nonNativeEvidence = nonNativeEvidence + 1
+      decisiveFailure = true
+    end
+
+    if nativeEvidence >= 5 then
+      local ok, source = pcall(function() return debugInfo(4, "s") end)
+      if ok and source == "[C]" then
+        nonNativeEvidence = nonNativeEvidence + 1
+        decisiveFailure = true
+      elseif ok and source ~= nil then
+        weakEvidence = weakEvidence + 1
+      end
+    end
+
+    local tracebackOk, traceback = pcall(debugTraceback)
+    if tracebackOk and type(traceback) == isString then
+      local lineCount = 1
+      for i = 1, #traceback do
+        if string.byte(traceback, i) == 10 then lineCount = lineCount + 1 end
+      end
+      maxStackDepth = lineCount + 5
+    end
+
+    local depthOk, depth = pcall(function()
+      local levels = 0
+      for level = 1, 24 do
+        local ok, source = pcall(function() return debugInfo(level, "s") end)
+        if (not ok) or source == nil then break end
+        levels = levels + 1
+      end
+      return levels
+    end)
+    if depthOk and type(depth) == isNumber then
+      stackDepth = depth
+      if depth > maxStackDepth then
+        nonNativeEvidence = nonNativeEvidence + 1
+        decisiveFailure = true
+      end
+    end
+  else
+    nonNativeEvidence = nonNativeEvidence + 1
+  end
+
+  if debugInfo and debugTraceback then
+    local builtinLevels = 0
+    local luaLevels = 0
+    local probeLevels = { 3, 4, 6, 8, 11 }
+    local builtinHitsByLevel = { 0, 0, 0, 0, 0 }
+
+    local function runProbe(invoke)
+      invoke(function()
+        for index, level in ipairs(probeLevels) do
+          local ok, source = pcall(function() return debugInfo(level, "s") end)
+          if ok and source == "[C]" then
+            builtinHitsByLevel[index] = builtinHitsByLevel[index] + 1
+          end
+        end
+      end)
+    end
+
+    local function callDirect(fn) fn() end
+    local function callNested(fn)
+      local function a() local function b() local function c() fn() end c() end b() end
+      a()
+    end
+    local function callInCoroutine(fn)
+      local co = coroutine and coroutine.create and coroutine.create(function() fn() end)
+      if co then coroutine.resume(co) else fn() end
+    end
+
+    runProbe(callDirect)
+    runProbe(callNested)
+    runProbe(callInCoroutine)
+
+    local levelsWithBuiltin = 0
+    for _, hits in ipairs(builtinHitsByLevel) do
+      if hits >= 2 then levelsWithBuiltin = levelsWithBuiltin + 1 end
+    end
+    builtinLevels = levelsWithBuiltin
+
+    if builtinLevels >= 1 then
+      nonNativeEvidence = nonNativeEvidence + 1
+      decisiveFailure = true
+    elseif luaLevels >= 2 then
+      weakEvidence = weakEvidence + 1
+    end
+
+    local severity = builtinLevels * 2 + luaLevels
+    if severity > 0 then
+      local scaled = (severity * 13 + nativeEvidence * 3 + (fingerprint % 29) + 9) % 29
+      if scaled < 1 then scaled = 1 end
+      keyAdjust = (keyAdjust + scaled * ((fingerprint % 131) + 5)) % MODULUS
+      if builtinLevels > 0 then tamperCount = tamperCount + 1 end
+    end
+  end
+
+  local shouldPenalize = decisiveFailure
+    or (nonNativeEvidence >= 2 and nativeEvidence >= 4)
+    or (weakEvidence >= 2 and nativeEvidence >= 5)
+
+  if shouldPenalize then
+    local penalty = nonNativeEvidence * 2 + weakEvidence
+    tamperCount = tamperCount + nonNativeEvidence + ((penalty > 0) and 1 or 0)
+    keyAdjust = (keyAdjust + penalty * (fingerprint + nativeEvidence + 10)) % MODULUS
+  end
+end
+
+local stringLib = lookup(baseEnv, "string")
+local stringDump = stringLib and lookup(stringLib, "dump")
+local pcallFn = lookup(baseEnv, "pcall")
+local debugLib = lookup(baseEnv, "debug")
+local debugGetinfo = debugLib and lookup(debugLib, "getinfo")
+local debugInfoFn = debugLib and lookup(debugLib, "info")
+local rawgetBuiltin = lookup(baseEnv, "rawget")
+local stringByte = stringLib and lookup(stringLib, "byte")
+
+local dumpWorks = false
+local getinfoUndumpable = false
+local infoUndumpable = false
+local pcallIsNative = false
+
+if stringDump and pcallFn then
+  local ok = pcallFn(stringDump, function() return 1 end)
+  if ok then dumpWorks = true else tamperCount = 1 end
+end
+
+if dumpWorks and debugGetinfo then
+  if pcallFn(stringDump, debugGetinfo) then tamperCount = 1 else getinfoUndumpable = true end
+end
+if dumpWorks and debugInfoFn then
+  if pcallFn(stringDump, debugInfoFn) then tamperCount = 1 else infoUndumpable = true end
+end
+local debugGetupvalue = debugLib and lookup(debugLib, "getupvalue")
+if dumpWorks and debugGetupvalue then
+  if pcallFn(stringDump, debugGetupvalue) then tamperCount = 1 end
+end
+
+local function whatIs(fn)
+  local info = debugGetinfo(fn, "S")
+  local what = (info and type(info) == "table") and info["what"] or nil
+  if (not what) or what == "" then
+    info = debugGetinfo(fn)
+    what = (info and type(info) == "table") and info["what"] or nil
+  end
+  return what
+end
+
+if dumpWorks and debugGetinfo and stringDump then
+  local what = whatIs(stringDump)
+  if what and what ~= "C" then tamperCount = 1 end
+end
+if getinfoUndumpable and rawgetBuiltin then
+  local what = whatIs(rawgetBuiltin)
+  if what and what ~= "C" then tamperCount = 1 end
+end
+if infoUndumpable and rawgetBuiltin then
+  local source = debugInfoFn(rawgetBuiltin, "s")
+  if source and source ~= "[C]" then tamperCount = 1 end
+end
+if getinfoUndumpable and pcallFn then
+  local what = whatIs(pcallFn)
+  if what and what ~= "C" then
+    tamperCount = 1
+  elseif what then
+    pcallIsNative = true
+  end
+end
+if infoUndumpable and pcallFn then
+  local source = debugInfoFn(pcallFn, "s")
+  if source and source ~= "[C]" then
+    tamperCount = 1
+  elseif source then
+    pcallIsNative = true
+  end
+end
+if not pcallIsNative and dumpWorks and pcallFn and stringDump then
+  if pcallFn(stringDump, pcallFn) then tamperCount = 1 else pcallIsNative = true end
+end
+
+local byteIsNative = false
+if getinfoUndumpable and stringByte then
+  local what = whatIs(stringByte)
+  if what and what ~= "C" then tamperCount = 1 elseif what then byteIsNative = true end
+end
+if not byteIsNative and infoUndumpable and stringByte then
+  local source = debugInfoFn(stringByte, "s")
+  if source and source ~= "[C]" then tamperCount = 1 elseif source then byteIsNative = true end
+end
+if not byteIsNative and dumpWorks and stringByte and stringDump and pcallFn then
+  if pcallFn(stringDump, stringByte) then tamperCount = 1 else byteIsNative = true end
+end
+
+local getmetatableFn = lookup(baseEnv, "getmetatable")
+local globalTable = lookup(baseEnv, "_G")
+if getmetatableFn and globalTable then
+  local globalMeta = getmetatableFn(globalTable)
+  if globalMeta then
+    local hasIndexHook = lookup(globalMeta, "__index")
+    local hasNewindexHook = lookup(globalMeta, "__newindex")
+    if hasIndexHook or hasNewindexHook then
+      return function() end
+    end
+  end
+end

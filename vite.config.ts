@@ -6,6 +6,9 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Relative asset URLs so the built site works when served from a
+    // sub-path (e.g. raw.githack.com/<user>/<repo>/<ref>/dist/).
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
