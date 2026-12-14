@@ -5,8 +5,8 @@ import os
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _cand in [os.path.join(_HERE, "deps"), "/app/applet/deps", "/app/deps"]:
-    if os.path.isdir(_cand) and _cand not in sys.path:
+for _cand in [os.environ.get("KENV1_DEPS_DIR") or "", os.path.join(_HERE, "deps"), "/app/applet/deps", "/app/deps"]:
+    if _cand and os.path.isdir(_cand) and _cand not in sys.path:
         sys.path.insert(0, _cand)
 
 import tempfile

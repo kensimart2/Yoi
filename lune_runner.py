@@ -18,7 +18,7 @@ from source_guard import verify_engine_files
 
 
 HERE = Path(__file__).resolve().parent
-LUNE_BIN = HERE / ".tools" / "lune-0.10.5" / "lune"
+LUNE_BIN = Path(os.environ.get("KENV1_LUNE_BIN") or (HERE / ".tools" / "lune-0.10.5" / "lune"))
 LUNE_HOST = HERE / "lune_sandbox_runner.luau"
 API_REGISTRY = HERE / "roblox_api_registry.luau"
 ALLOWED_ENGINES = {HERE / "dumper.lua", HERE / "dumper2.lua", HERE / "bypass.lua", HERE / "Revea.lua"}

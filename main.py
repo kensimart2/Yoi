@@ -20,7 +20,9 @@ from typing import Callable
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DEPS_DIR = BASE_DIR / "deps"
+_RUNTIME_FALLBACK_DIR = Path(os.environ.get("KENV1_RUNTIME_DIR") or (Path(tempfile.gettempdir()) / "kenv1_runtime"))
+_DEPS_ENV = os.environ.get("KENV1_DEPS_DIR", "").strip()
+DEPS_DIR = Path(_DEPS_ENV) if _DEPS_ENV else (BASE_DIR / "deps" if os.access(BASE_DIR, os.W_OK) else _RUNTIME_FALLBACK_DIR / "deps")
 if DEPS_DIR.exists() and str(DEPS_DIR) not in sys.path:
     sys.path.insert(0, str(DEPS_DIR))
 
@@ -175,77 +177,113 @@ def ensure_runtime_dependencies(log_fn: Callable[[str, str], None] | None = None
         else:
             print(msg, flush=True)
 
-    dist_index = BASE_DIR / "dist" / "index.html"
-    if not dist_index.is_file() and shutil.which("npm"):
-        emit("[supervisor] Membangun antarmuka web (vite build)...", "info")
-        try:
-            subprocess.run(["npm", "run", "build"], cwd=str(BASE_DIR), check=True)
-            emit("[supervisor] Antarmuka web siap.", "info")
-        except Exception as exc:
-            emit(f"[supervisor] WARNING: Gagal build UI: {exc}", "warn")
-
-    req_file = BASE_DIR / "requirements.txt"
-    needs_pip = False
+    lock_path = Path(tempfile.gettempdir()) / "kenv1_deps_bootstrap.lock"
+    lock_file = None
     try:
-        discord_mod = importlib.import_module("discord")
-        aiohttp_mod = importlib.import_module("aiohttp")
-        lupa_mod = importlib.import_module("lupa")
-        if not hasattr(discord_mod, "Intents") or not hasattr(aiohttp_mod, "ClientSession") or not hasattr(lupa_mod, "LuaRuntime"):
-            needs_pip = True
-    except Exception:
-        needs_pip = True
-
-    if needs_pip and req_file.is_file():
-        emit("[supervisor] Memulihkan dependensi Python ke ./deps...", "info")
         try:
-            shutil.rmtree(DEPS_DIR, ignore_errors=True)
-            DEPS_DIR.mkdir(parents=True, exist_ok=True)
-            pip_tool = Path(tempfile.gettempdir()) / "kenv1_pip_tool"
-            if not (pip_tool / "pip").is_dir():
-                get_pip = Path(tempfile.gettempdir()) / "kenv1_get_pip.py"
-                urllib.request.urlretrieve("https://bootstrap.pypa.io/get-pip.py", str(get_pip))
+            lock_file = open(lock_path, "w")
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        except OSError:
+            lock_file = None
+
+        dist_index = BASE_DIR / "dist" / "index.html"
+        if not dist_index.is_file() and shutil.which("npm"):
+            emit("[supervisor] Membangun antarmuka web (vite build)...", "info")
+            try:
+                subprocess.run(["npm", "run", "build"], cwd=str(BASE_DIR), check=True)
+                emit("[supervisor] Antarmuka web siap.", "info")
+            except Exception as exc:
+                emit(f"[supervisor] WARNING: Gagal build UI: {exc}", "warn")
+
+        req_file = BASE_DIR / "requirements.txt"
+        needs_pip = False
+        try:
+            discord_mod = importlib.import_module("discord")
+            aiohttp_mod = importlib.import_module("aiohttp")
+            lupa_mod = importlib.import_module("lupa")
+            if not hasattr(discord_mod, "Intents") or not hasattr(aiohttp_mod, "ClientSession") or not hasattr(lupa_mod, "LuaRuntime"):
+                needs_pip = True
+        except Exception:
+            needs_pip = True
+
+        if needs_pip and req_file.is_file():
+            emit(f"[supervisor] Memulihkan dependensi Python ke {DEPS_DIR}...", "info")
+            try:
+                shutil.rmtree(DEPS_DIR, ignore_errors=True)
+                DEPS_DIR.mkdir(parents=True, exist_ok=True)
+                env = os.environ.copy()
+                pip_check = subprocess.run(
+                    [sys.executable, "-m", "pip", "--version"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if pip_check.returncode != 0:
+                    pip_tool = Path(tempfile.gettempdir()) / "kenv1_pip_tool"
+                    if not (pip_tool / "pip").is_dir():
+                        get_pip = Path(tempfile.gettempdir()) / f"kenv1_get_pip_{os.getpid()}.py"
+                        urllib.request.urlretrieve("https://bootstrap.pypa.io/get-pip.py", str(get_pip))
+                        subprocess.run(
+                            [sys.executable, str(get_pip), "--no-warn-script-location", "--target", str(pip_tool)],
+                            check=True,
+                        )
+                        get_pip.unlink(missing_ok=True)
+                    cur_pp = env.get("PYTHONPATH", "")
+                    env["PYTHONPATH"] = f"{pip_tool}:{cur_pp}" if cur_pp else str(pip_tool)
                 subprocess.run(
-                    [sys.executable, str(get_pip), "--no-warn-script-location", "--target", str(pip_tool)],
+                    [
+                        sys.executable, "-m", "pip", "install",
+                        "--no-cache-dir", "--upgrade", "--target", str(DEPS_DIR),
+                        "-r", str(req_file),
+                    ],
+                    env=env,
                     check=True,
                 )
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(pip_tool)
-            subprocess.run(
-                [
-                    sys.executable, "-m", "pip", "install",
-                    "--no-cache-dir", "--upgrade", "--target", str(DEPS_DIR),
-                    "-r", str(req_file),
-                ],
-                env=env,
-                check=True,
-            )
-            if str(DEPS_DIR) not in sys.path:
-                sys.path.insert(0, str(DEPS_DIR))
-            importlib.invalidate_caches()
-            for mod_name in list(sys.modules):
-                if mod_name == "discord" or mod_name.startswith(("discord.", "aiohttp", "lupa")):
-                    sys.modules.pop(mod_name, None)
-            emit("[supervisor] Dependensi Python siap.", "info")
-        except Exception as exc:
-            emit(f"[supervisor] WARNING: Gagal memulihkan dependensi Python: {exc}", "warn")
+                if str(DEPS_DIR) not in sys.path:
+                    sys.path.insert(0, str(DEPS_DIR))
+                importlib.invalidate_caches()
+                for mod_name in list(sys.modules):
+                    if mod_name == "discord" or mod_name.startswith(("discord.", "aiohttp", "lupa")):
+                        sys.modules.pop(mod_name, None)
+                emit("[supervisor] Dependensi Python siap.", "info")
+            except Exception as exc:
+                emit(f"[supervisor] WARNING: Gagal memulihkan dependensi Python: {exc}", "warn")
 
-    lune_bin = BASE_DIR / ".tools" / "lune-0.10.5" / "lune"
-    if not (lune_bin.is_file() and os.access(lune_bin, os.X_OK)):
-        emit("[supervisor] Memulihkan runtime Lune 0.10.5...", "info")
-        try:
-            lune_bin.parent.mkdir(parents=True, exist_ok=True)
-            lune_zip = Path(tempfile.gettempdir()) / "kenv1_lune.zip"
-            urllib.request.urlretrieve(
-                "https://github.com/lune-org/lune/releases/download/v0.10.5/lune-0.10.5-linux-x86_64.zip",
-                str(lune_zip),
-            )
-            with zipfile.ZipFile(lune_zip, "r") as zf:
-                zf.extractall(lune_bin.parent)
-            lune_zip.unlink(missing_ok=True)
-            os.chmod(lune_bin, 0o755)
-            emit("[supervisor] Runtime Lune 0.10.5 siap.", "info")
-        except Exception as exc:
-            emit(f"[supervisor] WARNING: Gagal memulihkan Lune 0.10.5: {exc}", "warn")
+        lune_env = os.environ.get("KENV1_LUNE_BIN", "").strip()
+        if lune_env:
+            lune_bin = Path(lune_env)
+        elif os.access(BASE_DIR, os.W_OK):
+            lune_bin = BASE_DIR / ".tools" / "lune-0.10.5" / "lune"
+        else:
+            lune_bin = _RUNTIME_FALLBACK_DIR / ".tools" / "lune-0.10.5" / "lune"
+        if not (lune_bin.is_file() and os.access(lune_bin, os.X_OK)):
+            emit("[supervisor] Memulihkan runtime Lune 0.10.5...", "info")
+            try:
+                import platform as _plat
+                arch = _plat.machine().lower()
+                lune_arch = "aarch64" if arch in {"aarch64", "arm64"} else "x86_64"
+                lune_bin.parent.mkdir(parents=True, exist_ok=True)
+                lune_zip = Path(tempfile.gettempdir()) / f"kenv1_lune_{lune_arch}_{os.getpid()}.zip"
+                urllib.request.urlretrieve(
+                    f"https://github.com/lune-org/lune/releases/download/v0.10.5/lune-0.10.5-linux-{lune_arch}.zip",
+                    str(lune_zip),
+                )
+                with zipfile.ZipFile(lune_zip, "r") as zf:
+                    zf.extractall(lune_bin.parent)
+                lune_zip.unlink(missing_ok=True)
+                os.chmod(lune_bin, 0o755)
+                emit("[supervisor] Runtime Lune 0.10.5 siap.", "info")
+            except Exception as exc:
+                emit(f"[supervisor] WARNING: Gagal memulihkan Lune 0.10.5: {exc}", "warn")
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_file.close()
+            except OSError:
+                pass
 
 
 def _now_utc() -> str:

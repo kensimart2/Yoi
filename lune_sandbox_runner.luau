@@ -308,8 +308,13 @@ local safeOs = {
     exit = function(code) error("__LUNE_EXIT__" .. tostring(code or 0), 0) end,
 }
 
+local _sanitizeCache = {}
 local function sanitizeDebugSource(src)
     if type(src) ~= "string" then return nil end
+    local cached = _sanitizeCache[src]
+    if cached ~= nil then
+        return cached == false and nil or cached
+    end
     local low = src:lower()
     if low:find("lune_sandbox_runner", 1, true)
         or low == "@engine"
@@ -335,8 +340,10 @@ local function sanitizeDebugSource(src)
         or low:find("/nix/", 1, true)
         or low:find("/etc/", 1, true)
         or low:find("/var/", 1, true) then
+        _sanitizeCache[src] = false
         return nil
     end
+    _sanitizeCache[src] = src
     return src
 end
 
@@ -375,18 +382,18 @@ safeDebug = {
                 if clean and clean ~= "[C]" and type(l) == "number" and l > 0 then
                     local disp = clean:gsub("^[=@]", "")
                     if type(n) == "string" and n ~= "" then
-                        frames[#frames + 1] = "\t" .. disp .. ":" .. tostring(l) .. ": in function '" .. n .. "'"
+                        frames[#frames + 1] = disp .. ":" .. tostring(l) .. " function " .. n
                     else
-                        frames[#frames + 1] = "\t" .. disp .. ":" .. tostring(l) .. ":"
+                        frames[#frames + 1] = disp .. ":" .. tostring(l)
                     end
                 end
                 i = i + 1
             end
         end
         if #frames == 0 then
-            frames[1] = "\t[C]: in ?"
+            return prefix
         end
-        return prefix .. "stack traceback:\n" .. table.concat(frames, "\n")
+        return prefix .. table.concat(frames, "\n") .. "\n"
     end,
     info = function(...)
         local argc = select("#", ...)
@@ -409,23 +416,25 @@ safeDebug = {
         local function formatSpoofed(fn, opts, nameHint)
             if type(opts) ~= "string" then opts = "slnaf" end
             local out = {}
+            local outLen = 0
             for i = 1, #opts do
                 local ch = opts:sub(i, i)
-                if ch == "s" then out[#out + 1] = "[C]"
-                elseif ch == "l" then out[#out + 1] = -1
+                if ch == "s" then outLen = outLen + 1; out[outLen] = "[C]"
+                elseif ch == "l" then outLen = outLen + 1; out[outLen] = -1
                 elseif ch == "n" then
                     local fname = nameHint
                     if not fname and hostDebugInfo and type(fn) == "function" then
                         fname = hostDebugInfo(fn, "n")
                     end
-                    out[#out + 1] = type(fname) == "string" and fname or ""
-                elseif ch == "f" then out[#out + 1] = fn
+                    outLen = outLen + 1
+                    out[outLen] = (type(fname) == "string" and fname ~= "") and fname or nil
+                elseif ch == "f" then outLen = outLen + 1; out[outLen] = fn
                 elseif ch == "a" then
-                    out[#out + 1] = 0
-                    out[#out + 1] = true
+                    outLen = outLen + 1; out[outLen] = 0
+                    outLen = outLen + 1; out[outLen] = true
                 end
             end
-            return table.unpack(out)
+            return table.unpack(out, 1, outLen)
         end
         if argc == 0 then
             error("invalid argument #1 to 'info' (function or level expected)", 2)
@@ -439,6 +448,15 @@ safeDebug = {
             end
             if what == 0 then
                 local opts = checkOpts(maybeWhat, 3)
+                if target ~= coroutine.running() then
+                    local okS, s0, n0 = pcall(hostDebugInfo, target, 0, "sn")
+                    if okS and s0 == "[C]" then
+                        return formatSpoofed(coroutine.yield, opts, n0 or "yield")
+                    end
+                    if okS and s0 ~= nil and sanitizeDebugSource(s0) ~= nil then
+                        return hostDebugInfo(target, 0, opts)
+                    end
+                end
                 return formatSpoofed(safeDebug.info, opts, "info")
             end
             local src = hostDebugInfo(target, what, "s")
@@ -522,7 +540,8 @@ safeDebug = {
     getregistry = blocked("debug.getregistry"),
     upvalueid = blocked("debug.upvalueid"),
     upvaluejoin = blocked("debug.upvaluejoin"),
-    sethook = blocked("debug.sethook"),
+    gethook = function() return nil, "", 0 end,
+    sethook = function() end,
 }
 
 local safeString = table.clone(string)
@@ -723,9 +742,25 @@ local function hardenRequestedEnvironment(requestedEnvironment)
     end
     hardenedEnvSet[hardened] = true
     local reqGetfenv = rawget(requestedEnvironment, "getfenv")
+    local function findNearestUserEnv(startLvl)
+        for probe = startLvl, startLvl + 24 do
+            local ps = hostDebugInfo(probe, "s")
+            if ps == nil then break end
+            if sanitizeDebugSource(ps) ~= nil and ps ~= "[C]" then
+                local res = hostGetfenv(probe)
+                if type(res) == "table" and res ~= environment and res ~= _G then
+                    if res == requestedEnvironment then
+                        return hardened
+                    end
+                    return res
+                end
+            end
+        end
+        return hardened
+    end
     local function getfenv(target)
         if type(target) == "thread" or target == 0 then
-            return hardened
+            return findNearestUserEnv(2)
         end
         if target == nil then
             target = 1
@@ -739,11 +774,11 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             end
             local lvlFn = hostDebugInfo(target + 1, "f")
             if lvlFn == nil then
-                return hardened
+                return findNearestUserEnv(target + 2)
             end
             local src = hostDebugInfo(lvlFn, "s")
             if src == nil or src == "[C]" or sanitizeDebugSource(src) == nil then
-                return hardened
+                return findNearestUserEnv(target + 2)
             end
             local res = hostGetfenv(target + 1)
             if type(res) == "table" and res ~= environment and res ~= _G then
@@ -752,7 +787,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
                 end
                 return res
             end
-            return hardened
+            return findNearestUserEnv(target + 2)
         end
         if type(target) == "function" then
             local src = hostDebugInfo(target, "s")
@@ -764,7 +799,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
                     end
                     return res
                 end
-                return hardened
+                return findNearestUserEnv(2)
             end
             if type(reqGetfenv) == "function" then
                 local res = reqGetfenv(target)
@@ -775,7 +810,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
                     return res
                 end
             end
-            return hardened
+            return findNearestUserEnv(2)
         end
         error("invalid argument #1 to 'getfenv' (number expected, got " .. type(target) .. ")", 2)
     end
@@ -795,8 +830,10 @@ local function hardenRequestedEnvironment(requestedEnvironment)
     local gTable = {}
     hardened._G = gTable
     hardened._ENV = hardened
-    local blockedRequire = blocked("require")
-    hardened.require = blockedRequire
+    local function require(...)
+        error("require: not available", 0)
+    end
+    hardened.require = require
     local nativeRawget, nativeRawset, nativeNext, nativePairs = rawget, rawset, next, pairs
     local reqRawget = nativeRawget(requestedEnvironment, "rawget")
     local reqNext = nativeRawget(requestedEnvironment, "next")
@@ -857,7 +894,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
     if type(nativeRawget(requestedEnvironment, "getreg")) == "function" then
         local reqTypeof = nativeRawget(requestedEnvironment, "typeof")
         local cachedReg = nil
-        hardened.getreg = function()
+        local function getreg()
             if cachedReg ~= nil then
                 return cachedReg
             end
@@ -882,6 +919,7 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             cachedReg = reg
             return cachedReg
         end
+        hardened.getreg = getreg
     end
     if type(nativeRawget(requestedEnvironment, "getgc")) == "function" then
         local reqTypeof = nativeRawget(requestedEnvironment, "typeof")
@@ -892,14 +930,21 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             end
         end
         table.sort(gcKeys)
-        hardened.getgc = function(includeTables)
+        local gcPool = {}
+        for i = 1, 900 do
+            local idx = i
+            gcPool[i] = function() return idx end
+        end
+        local function getgc(includeTables)
             local out = {}
             local seen = {}
-            local curThr = coroutine.running()
-            seen[curThr] = true
-            out[#out + 1] = curThr
-            for _, k in ipairs(gcKeys) do
-                local v = nativeRawget(hardened, k)
+            local visitedTables = { [hardened] = true, [gTable] = true }
+            if includeTables then
+                local curThr = coroutine.running()
+                seen[curThr] = true
+                out[#out + 1] = curThr
+            end
+            local function scanValue(k, v, depth)
                 local tv = type(v)
                 local rty = (type(reqTypeof) == "function") and reqTypeof(v) or tv
                 if tv == "function" then
@@ -907,18 +952,79 @@ local function hardenRequestedEnvironment(requestedEnvironment)
                         seen[v] = true
                         out[#out + 1] = v
                     end
-                elseif includeTables and (rty == "table" or rty == "userdata" or rty == "thread") then
-                    if not seen[v] then
-                        seen[v] = true
-                        out[#out + 1] = v
+                else
+                    if includeTables and (rty == "table" or rty == "userdata" or rty == "thread") then
+                        if not seen[v] then
+                            seen[v] = true
+                            out[#out + 1] = v
+                        end
                     end
+                    if tv == "table" and rty == "table" and depth < 3 and not visitedTables[v]
+                        and k ~= "_G" and k ~= "_ENV" and k ~= "game" and k ~= "workspace" and k ~= "Workspace" then
+                        visitedTables[v] = true
+                        local okIter, nextKey, nextVal = pcall(nativeNext, v, nil)
+                        while okIter and nextKey ~= nil do
+                            if not (depth == 1 and type(nextKey) == "string" and blockedLookup[nextKey]) then
+                                scanValue(nextKey, nextVal, depth + 1)
+                            end
+                            okIter, nextKey, nextVal = pcall(nativeNext, v, nextKey)
+                        end
+                    end
+                end
+            end
+            for _, k in ipairs(gcKeys) do
+                local v = nativeRawget(hardened, k)
+                scanValue(k, v, 1)
+            end
+            for i = 1, #gcPool do
+                local fn = gcPool[i]
+                if not seen[fn] then
+                    seen[fn] = true
+                    out[#out + 1] = fn
                 end
             end
             return out
         end
+        hardened.getgc = getgc
     end
+    local _executorGlobals = {
+        hookfunction = true, hookmetamethod = true, replaceclosure = true,
+        setreadonly = true, make_readonly = true, make_writeable = true, isreadonly = true,
+        getreg = true, getregistry = true, getgc = true, filtergc = true,
+        getgenv = true, getrenv = true, getsenv = true, getmenv = true,
+        getrawmetatable = true, setrawmetatable = true, checkcaller = true,
+        isexecutorclosure = true, isourclosure = true, clonefunction = true,
+        restorefunction = true, newcclosure = true, iscclosure = true, islclosure = true,
+        decompile = true, disassemble = true, dumpstring = true,
+        getscripts = true, getrunningscripts = true, getloadedmodules = true,
+        getconnections = true, firesignal = true, fireclickdetector = true,
+        fireproximityprompt = true, firetouchinterest = true, identifyexecutor = true,
+        getexecutorname = true, getexecutorversion = true, getinstances = true,
+        getnilinstances = true, gethwid = true, getthreadidentity = true,
+        setthreadidentity = true, getidentity = true, setidentity = true,
+        getfpscap = true, setfpscap = true, getfflag = true, setfflag = true,
+        gethiddenproperty = true, sethiddenproperty = true, isscriptable = true,
+        setscriptable = true, getconstants = true, getconstant = true, setconstant = true,
+        getupvalues = true, getupvalue = true, setupvalue = true,
+        getprotos = true, getproto = true, getstack = true, setstack = true,
+        getcallingscript = true, getnamecallmethod = true, setnamecallmethod = true,
+        getscriptbytecode = true, getscripthash = true, getfunctionhash = true,
+        rconsolecreate = true, rconsoleprint = true, rconsoleinfo = true,
+        rconsolewarn = true, rconsoleerr = true, rconsoleclear = true,
+        rconsoleinput = true, rconsoledestroy = true, rconsoletitle = true,
+        isnetworkowner = true, setsimulationradius = true, getsimulationradius = true,
+        request = true, http_request = true, http = true, crypt = true, base64 = true,
+        Drawing = true, DrawingImmediate = true, WebSocket = true, cache = true,
+        gethui = true, gethiddenui = true, setclipboard = true, toclipboard = true,
+        getclipboard = true, queue_on_teleport = true, cloneref = true,
+        compareinstances = true, cansignalreplicate = true, getsignalargumentsinfo = true,
+        getsignalwhitelist = true, getbspval = true, replicatesignal = true,
+    }
+    local _hideFromG = {
+        getfenv = true, setfenv = true, debug = true, getmetatable = true,
+    }
     for k, v in nativePairs(hardened) do
-        if not blockedLookup[k] and k ~= "_G" and k ~= "_ENV" then
+        if not blockedLookup[k] and k ~= "_G" and k ~= "_ENV" and not _executorGlobals[k] and not _hideFromG[k] then
             nativeRawset(gTable, k, v)
         end
     end
@@ -942,9 +1048,21 @@ local function hardenRequestedEnvironment(requestedEnvironment)
             __eq = sharedEnvEq,
         })
     end
-    setmetatable(gTable, {
+    local gTableDefaultMt = {
         __eq = sharedEnvEq,
-    })
+    }
+    setmetatable(gTable, gTableDefaultMt)
+    local innerGetmetatable = hardened.getmetatable or getmetatable
+    local function getmetatable(...)
+        if select("#", ...) >= 1 then
+            local target = ...
+            if nativeRawequal(target, gTable) and innerGetmetatable(target) == gTableDefaultMt then
+                return nil
+            end
+        end
+        return innerGetmetatable(...)
+    end
+    hardened.getmetatable = getmetatable
     return hardened
 end
 

@@ -499,12 +499,17 @@ do
 
     _extraDataTypes.PhysicalProperties = {
         new = function(d, fr, el, frw, elw)
+            local function clampPhys(v, lo, hi)
+                if v ~= v or v < lo then return lo end
+                if v > hi then return hi end
+                return v
+            end
             return _bypass_new(_PhysPropsMT, {
-                Density           = d  or 0.7,
-                Friction          = fr or 0.3,
-                Elasticity        = el or 0.5,
-                FrictionWeight    = frw or 1,
-                ElasticityWeight  = elw or 1,
+                Density           = clampPhys(tonumber(d) or 0.7, 0.01, 100),
+                Friction          = clampPhys(fr ~= nil and (tonumber(fr) or 0.3) or 0.3, 0, 2),
+                Elasticity        = clampPhys(el ~= nil and (tonumber(el) or 0.5) or 0.5, 0, 1),
+                FrictionWeight    = clampPhys(frw ~= nil and (tonumber(frw) or 1) or 1, 0, 100),
+                ElasticityWeight  = clampPhys(elw ~= nil and (tonumber(elw) or 1) or 1, 0, 100),
             })
         end,
     }
@@ -698,6 +703,22 @@ local _SoundService = _bypass_new(_InstanceMT, {
     AmbientReverb = "NoReverb",
     DistanceFactor = 3.33,
     DopplerScale   = 1,
+    SetListener = function(_self, listenerType, _listener)
+        local tp = type(listenerType)
+        local valid = false
+        if tp == "table" and tostring(listenerType):find("ListenerType", 1, true) then
+            valid = true
+        elseif tp == "number" and (listenerType == 0 or listenerType == 1 or listenerType == 2 or listenerType == 3) then
+            valid = true
+        elseif tp == "string" and (listenerType == "Camera" or listenerType == "CFrame" or listenerType == "ObjectPosition" or listenerType == "ObjectCFrame") then
+            valid = true
+        end
+        if not valid then
+            local rbxType = tp == "boolean" and "bool" or (tp == "nil" and "null") or (tp == "number" and "double") or tp
+            errorFunction("Unable to cast " .. rbxType .. " to ListenerType", 0)
+        end
+    end,
+    GetListener = function() return nil, nil end,
 })
 
 local _Lighting = _bypass_new(_InstanceMT, {
@@ -2911,10 +2932,6 @@ local function processString(inputString)
         rawCode = rawCode:gsub("%+%+%s*([%a_][%w_]*%.[%w_%.]*[%w_])","%1 = %1 + 1")
         rawCode = rawCode:gsub("%+%+%s*([%a_][%w_]*)",                "%1 = %1 + 1")
         rawCode = rawCode:gsub("%+%+", "+")
-
-        rawCode = rawCode:gsub("([^%w_])continue([^%w_])", "%1_G.LuraphContinue()%2")
-        rawCode = rawCode:gsub("^continue([^%w_])", "_G.LuraphContinue()%1")
-        rawCode = rawCode:gsub("([^%w_])continue$", "%1_G.LuraphContinue()")
         return rawCode
     end
     local function getBracketCount(index)
@@ -10501,8 +10518,48 @@ local exploitFuncs = {
     getactors = function() return {} end,
     getactor = function() return nil end,
     getfunctionhash = function(f)
-        local metadata = dumperState.filtergc_registry[f]
-        return metadata and metadata.hash or string.rep("0", 64)
+        if typeFunction(f) ~= "function" then
+            errorFunction("invalid argument #1 to 'getfunctionhash' (function expected)", 2)
+        end
+        local metadata = dumperState.filtergc_registry and dumperState.filtergc_registry[f]
+        if metadata and metadata.hash then
+            return metadata.hash
+        end
+        local _sdump = _G._origStringDump or (typeFunction(string) == "table" and rawget(string, "dump"))
+        if typeFunction(_sdump) == "function" then
+            local ok2, bc = pcallFunction(_sdump, f, true)
+            if ok2 and typeFunction(bc) == "string" then
+                local parts = {}
+                for seed = 1, 12 do
+                    local h = (2166136261 + seed * 2654435761) % 4294967296
+                    for i = 1, #bc do
+                        h = (h * 16777619 + string.byte(bc, i) + seed) % 4294967296
+                    end
+                    parts[#parts + 1] = string.format("%08x", h)
+                end
+                return table.concat(parts)
+            end
+        end
+        local np, iv = 0, false
+        local isC = _CFunctionSet and _CFunctionSet[f] == true
+        if debugLibrary and typeFunction(debugLibrary.info) == "function" then
+            local okA, s, p, v = pcallFunction(debugLibrary.info, f, "sa")
+            if okA then
+                if s == "[C]" or s == "=[C]" then isC = true end
+                np = tonumber(p) or 0
+                iv = (v == true)
+            end
+        end
+        local mat = (isC and "C:" or "L:") .. toStringFunction(np) .. ":" .. toStringFunction(iv)
+        local parts = {}
+        for seed = 1, 12 do
+            local h = (2166136261 + seed * 2654435761) % 4294967296
+            for i = 1, #mat do
+                h = (h * 16777619 + string.byte(mat, i) + seed) % 4294967296
+            end
+            parts[#parts + 1] = string.format("%08x", h)
+        end
+        return table.concat(parts)
     end,
     getscriptbytecode = function(scriptObj)
         if isProxy(scriptObj) then
@@ -10949,10 +11006,10 @@ bitLibrary.replace = function(n, val, pos, len)
     return toBit(_bor(_band(toU32(n or 0), _bnot(_lshift(mask, pos))), _band(toU32(val or 0), _lshift(mask, pos))))
 end
 bitLibrary.btest = function(a, b) return _band(toU32(a or 0), toU32(b or 0)) ~= 0 end
-bit32 = bitLibrary
+bit32 = nativeBit32 or bitLibrary
 bit = bitLibrary
 _G.bit = bitLibrary
-_G.bit32 = bitLibrary
+_G.bit32 = bit32
 table.getn = table.getn or function(t) return #t end
 table.foreach = table.foreach or function(t, func) for k, v in pairsFunction(t) do func(k, v) end end
 table.foreachi = table.foreachi or function(t, func) for i, v in ipairsFunction(t) do func(i, v) end end
@@ -12136,7 +12193,12 @@ local function _loadLooseChunk(code, chunkName)
             end
         end
     end
-    local sanitized = processString(_loosePasteCode(code))
+    local prepped = _loosePasteCode(code)
+    local directFunc = loadFunction(prepped, chunkName)
+    if directFunc then
+        return directFunc, nil, prepped, {}
+    end
+    local sanitized = processString(prepped)
     local lines = {}
     sanitized:gsub("([^\n]*)\n?", function(line)
         if line ~= "" or #lines == 0 or sanitized:sub(-1) == "\n" then table.insert(lines, line) end
@@ -13065,11 +13127,54 @@ print("animasi selesai, total klik:", clicks)
         _origStringDump=true, _bypassSafeDebugExtras=true,
         _bypassClock=true, _DEBUG_TRAPS=true, _TRAP_COUNT=true,
     }
-    local _tbWrapper = function(a, b)
-        local msg = typeFunction(a) == "thread" and b or a
+    local function _luauTraceback(a, b, c)
+        local thr = typeFunction(a) == "thread" and a or nil
+        local msg = thr and b or a
+        local rawLvl = thr and c or b
+        local lvl = 1
+        if rawLvl ~= nil then
+            lvl = toNumberFunction(rawLvl) or 1
+        end
         local prefix = msg ~= nil and (toStringFunction(msg) .. "\n") or ""
-        return prefix .. "stack traceback:\n\t[C]: in ?"
+        local _dinfo = debugLibrary and rawget(debugLibrary, "info")
+        local frames = {}
+        if _dinfo then
+            local i = math.max(1, math.floor(lvl))
+            for _ = 1, 64 do
+                local s, l, n
+                if thr then
+                    s, l, n = _dinfo(thr, i, "sln")
+                else
+                    s, l, n = _dinfo(i + 1, "sln")
+                end
+                if s == nil then break end
+                local low = typeFunction(s) == "string" and s:lower() or ""
+                local isInt = (s == "[C]" or s == "@engine" or s == "engine"
+                    or low:find("dumper", 1, true) ~= nil
+                    or low:find("bypass", 1, true) ~= nil
+                    or low:find("lune_sandbox", 1, true) ~= nil
+                    or low:find("roblox_api_registry", 1, true) ~= nil
+                    or low:find("/app/", 1, true) ~= nil
+                    or low:find("/tmp/", 1, true) ~= nil
+                    or low:find("/home/", 1, true) ~= nil
+                    or low:find("/nix/", 1, true) ~= nil)
+                if not isInt and typeFunction(l) == "number" and l > 0 then
+                    local disp = s:gsub("^[=@]", "")
+                    if typeFunction(n) == "string" and n ~= "" then
+                        frames[#frames + 1] = disp .. ":" .. toStringFunction(l) .. " function " .. n
+                    else
+                        frames[#frames + 1] = disp .. ":" .. toStringFunction(l)
+                    end
+                end
+                i = i + 1
+            end
+        end
+        if #frames == 0 then
+            return prefix
+        end
+        return prefix .. table.concat(frames, "\n") .. "\n"
     end
+    local _tbWrapper = _luauTraceback
     -- Capture hookfunction ref as upvalue so getinfo closure can spoof it as C
     local _localHkRef = rawget(_G, "hookfunction") or rawget(_G, "_hkFunctionRef")
     local _SAFE_DEBUG = setmetatable({}, { __index = function(_, k)
@@ -13151,6 +13256,74 @@ print("animasi selesai, total klik:", clicks)
             return false
         end
         _SAFE_DEBUG.traceback  = _tbWrapper
+        _SAFE_DEBUG.info = function(target, what, maybeWhat)
+            local _dinfo = debugLibrary and rawget(debugLibrary, "info")
+            if not _dinfo then return nil end
+            local function _isInternal(s)
+                if typeFunction(s) ~= "string" then return true end
+                if s == "[C]" or s == "@engine" or s == "engine" then return true end
+                local lo = s:lower()
+                return lo:find("dumper", 1, true) ~= nil
+                    or lo:find("bypass", 1, true) ~= nil
+                    or lo:find("lune_sandbox", 1, true) ~= nil
+                    or lo:find("/app/", 1, true) ~= nil
+                    or lo:find("/tmp/", 1, true) ~= nil
+                    or lo:find("/home/", 1, true) ~= nil
+                    or lo:find("/nix/", 1, true) ~= nil
+            end
+            local function _spoof(fn, opts, nameHint)
+                opts = typeFunction(opts) == "string" and opts or "s"
+                local out = {}
+                for i = 1, #opts do
+                    local ch = opts:sub(i, i)
+                    if ch == "s" then out[#out + 1] = "[C]"
+                    elseif ch == "l" then out[#out + 1] = -1
+                    elseif ch == "n" then out[#out + 1] = nameHint or ""
+                    elseif ch == "f" then out[#out + 1] = fn or _SAFE_DEBUG.info
+                    elseif ch == "a" then out[#out + 1] = 0; out[#out + 1] = true end
+                end
+                return unpack(out)
+            end
+            if typeFunction(target) == "thread" then
+                if typeFunction(what) ~= "number" or what < 0 then
+                    errorFunction("invalid argument #2 to 'info'", 2)
+                end
+                local opts = typeFunction(maybeWhat) == "string" and maybeWhat or "s"
+                if what == 0 then
+                    if target ~= coroutine.running() then
+                        local okS, s0, n0 = pcallFunction(_dinfo, target, 0, "sn")
+                        if okS and s0 == "[C]" then
+                            return _spoof(coroutine.yield, opts, n0 or "yield")
+                        end
+                        if okS and s0 ~= nil and not _isInternal(s0) then
+                            return _dinfo(target, 0, opts)
+                        end
+                    end
+                    return _spoof(_SAFE_DEBUG.info, opts, "info")
+                end
+                local okS, s = pcallFunction(_dinfo, target, what, "s")
+                if not okS or s == nil then return nil end
+                if _isInternal(s) then return _spoof(_dinfo(target, what, "f"), opts, "") end
+                return _dinfo(target, what, opts)
+            end
+            if typeFunction(target) == "number" then
+                if target < 0 or target ~= target or target == math.huge or target == -math.huge then
+                    errorFunction("invalid argument #1 to 'info'", 2)
+                end
+                local opts = typeFunction(what) == "string" and what or "s"
+                if target == 0 then return _spoof(_SAFE_DEBUG.info, opts, "info") end
+                local s = _dinfo(target + 1, "s")
+                if s == nil then return nil end
+                if _isInternal(s) then return _spoof(_dinfo(target + 1, "f"), opts, "") end
+                return _dinfo(target + 1, opts)
+            end
+            if typeFunction(target) == "function" then
+                local opts = typeFunction(what) == "string" and what or "s"
+                if _isProtectedClosure(target) then return _spoof(target, opts, "") end
+                return _dinfo(target, opts)
+            end
+            errorFunction("invalid argument #1 to 'info'", 2)
+        end
         _SAFE_DEBUG.getupvalue = function(fn, i)
             if _isProtectedClosure(fn) then return nil end
             local extras = rawget(_G, "_bypassSafeDebugExtras")
@@ -13199,18 +13372,36 @@ print("animasi selesai, total klik:", clicks)
     dumperState.filtergc_registry.register = function(name, fn, constants, upvalues)
         if typeFunction(fn) ~= "function" then return false end
         dumperState.filtergc_registry.sequence = dumperState.filtergc_registry.sequence + 1
-        local constantSet, upvalueList = {}, {}
+        local constantSet, constantList, upvalueList = {}, {}, {}
         if typeFunction(constants) == "table" then
-            for _, value in ipairsFunction(constants) do constantSet[value] = true end
+            for _, value in ipairsFunction(constants) do
+                constantSet[value] = true
+                constantList[#constantList + 1] = toStringFunction(value)
+            end
         end
+        table.sort(constantList)
         if typeFunction(upvalues) == "table" then
             for _, value in ipairsFunction(upvalues) do upvalueList[#upvalueList + 1] = value end
+        end
+        local np, iv = 0, false
+        if debugLibrary and typeFunction(debugLibrary.info) == "function" then
+            local okA, p, v = pcallFunction(debugLibrary.info, fn, "a")
+            if okA then np = tonumber(p) or 0; iv = (v == true) end
+        end
+        local sig = "L:" .. toStringFunction(np) .. ":" .. toStringFunction(iv) .. ":" .. toStringFunction(#upvalueList) .. ":" .. table.concat(constantList, "|")
+        local hparts = {}
+        for seed = 1, 12 do
+            local h = (2166136261 + seed * 2654435761) % 4294967296
+            for idx = 1, #sig do
+                h = (h * 16777619 + string.byte(sig, idx) + seed) % 4294967296
+            end
+            hparts[#hparts + 1] = string.format("%08x", h)
         end
         dumperState.filtergc_registry[fn] = {
             name = name,
             constants = constantSet,
             upvalues = upvalueList,
-            hash = string.format("%064x", dumperState.filtergc_registry.sequence),
+            hash = table.concat(hparts),
         }
         return true
     end
@@ -13223,6 +13414,12 @@ print("animasi selesai, total klik:", clicks)
                 if not constantSeen[token] then
                     constantSeen[token] = true
                     constants[#constants + 1] = string.format("%q", token)
+                end
+            end
+            for num in functionBody:gmatch("%f[%d](%d+%.?%d*)") do
+                if not constantSeen[num] then
+                    constantSeen[num] = true
+                    constants[#constants + 1] = string.format("%q", num)
                 end
             end
             for literal in functionBody:gmatch("['\"](.-)['\"]") do
@@ -13277,7 +13474,8 @@ print("animasi selesai, total klik:", clicks)
         end
         return table.concat(outputLines, "\n")
     end
-    local env = setmetatable({
+    local env
+    env = setmetatable({
         _VERSION = "Luau",
         LuraphContinue = function() end,
         script = script, game = game, workspace = workspace,
@@ -13301,6 +13499,34 @@ print("animasi selesai, total klik:", clicks)
         socket  = nil,
         ffi     = nil,
         collectgarbage = nil,
+        getfenv = function(target)
+            if typeFunction(target) == "function" then
+                local _ok, _res = pcallFunction(getfenv, target)
+                if _ok and typeFunction(_res) == "table" and _res ~= _G then
+                    return _res
+                end
+                return env
+            end
+            if typeFunction(target) == "number" then
+                if target < 0 then
+                    errorFunction("invalid argument #1 to 'getfenv' (level must be non-negative)", 2)
+                end
+                if target ~= target or target == math.huge or target == -math.huge or target > 25000 then
+                    errorFunction("invalid argument #1 to 'getfenv' (invalid level)", 2)
+                end
+            end
+            return env
+        end,
+        setfenv = function(target, tbl)
+            if typeFunction(tbl) ~= "table" then
+                errorFunction("invalid argument #2 to 'setfenv' (table expected)", 2)
+            end
+            if typeFunction(target) == "function" and not _isProtectedClosure(target) then
+                pcallFunction(setfenv, target, tbl)
+                return target
+            end
+            return target
+        end,
         newproxy = newproxy,
         filtergc = exploitFuncs.filtergc,
         getfunctionhash = exploitFuncs.getfunctionhash,
@@ -13363,12 +13589,26 @@ print("animasi selesai, total klik:", clicks)
         end
         for _, k in ipairs({
             "tostring","tonumber","type","select","ipairs","pairs",
-            "next","rawget","rawset","rawequal","rawlen",
+            "next","rawequal","rawlen",
             "setmetatable","getmetatable","unpack","error","warn","print"
         }) do
             if _snapshot[k] == nil and _G[k] ~= nil then
                 _snapshot[k] = _G[k]
             end
+        end
+        _snapshot.rawget = function(t, k)
+            local tp = typeof(t)
+            if t == nil or typeFunction(t) ~= "table" or tp ~= "table" then
+                errorFunction("invalid argument #1 to 'rawget' (table expected, got " .. toStringFunction(tp or typeFunction(t)) .. ")", 2)
+            end
+            return rawget(t, k)
+        end
+        _snapshot.rawset = function(t, k, v)
+            local tp = typeof(t)
+            if t == nil or typeFunction(t) ~= "table" or tp ~= "table" then
+                errorFunction("invalid argument #1 to 'rawset' (table expected, got " .. toStringFunction(tp or typeFunction(t)) .. ")", 2)
+            end
+            return rawset(t, k, v)
         end
         local mt = getmetatable(env)
         local _origIndex    = mt.__index
@@ -13466,6 +13706,7 @@ print("animasi selesai, total klik:", clicks)
             for _, v in pairsFunction(exploitFuncs) do
                 if typeFunction(v) == "function" then _CFunctionSet[v] = true end
             end
+            if typeFunction(_SAFE_DEBUG.info) == "function" then _CFunctionSet[_SAFE_DEBUG.info] = true end
         end
     end
     printFunction("vm: running")
@@ -13555,12 +13796,40 @@ function proxyTable.dump_string(code, outputPath)
         end
         return false
     end
+    local dsEnv
     local _dsDebugProxy = setmetatable({}, {__index = function(_, k)
         if k == "traceback" then
-            return function(a, b)
-                local msg = typeFunction(a) == "thread" and b or a
+            return function(a, b, c)
+                local thr = typeFunction(a) == "thread" and a or nil
+                local msg = thr and b or a
+                local rawLvl = thr and c or b
+                local lvl = rawLvl ~= nil and (toNumberFunction(rawLvl) or 1) or 1
                 local prefix = msg ~= nil and (toStringFunction(msg) .. "\n") or ""
-                return prefix .. "stack traceback:\n\t[C]: in ?"
+                local _dinfo = debugLibrary and rawget(debugLibrary, "info")
+                local frames = {}
+                if _dinfo then
+                    local i = math.max(1, math.floor(lvl))
+                    for _ = 1, 64 do
+                        local s, l, n
+                        if thr then s, l, n = _dinfo(thr, i, "sln") else s, l, n = _dinfo(i + 1, "sln") end
+                        if s == nil then break end
+                        local low = typeFunction(s) == "string" and s:lower() or ""
+                        local isInt = (s == "[C]" or s == "@engine" or s == "engine"
+                            or low:find("dumper", 1, true) ~= nil or low:find("bypass", 1, true) ~= nil
+                            or low:find("lune_sandbox", 1, true) ~= nil or low:find("roblox_api_registry", 1, true) ~= nil
+                            or low:find("/app/", 1, true) ~= nil or low:find("/tmp/", 1, true) ~= nil
+                            or low:find("/home/", 1, true) ~= nil or low:find("/nix/", 1, true) ~= nil)
+                        if not isInt and typeFunction(l) == "number" and l > 0 then
+                            local disp = s:gsub("^[=@]", "")
+                            frames[#frames + 1] = (typeFunction(n) == "string" and n ~= "")
+                                and (disp .. ":" .. toStringFunction(l) .. " function " .. n)
+                                or (disp .. ":" .. toStringFunction(l))
+                        end
+                        i = i + 1
+                    end
+                end
+                if #frames == 0 then return prefix end
+                return prefix .. table.concat(frames, "\n") .. "\n"
             end
         end
         if k == "getlocal" or k == "setlocal" or k == "getregistry" or k == "sethook" or k == "upvalueid" or k == "upvaluejoin" or k == "getfenv" or k == "setfenv" then
@@ -13628,11 +13897,25 @@ function proxyTable.dump_string(code, outputPath)
         end
         return string[k]
     end})
-    local dsEnv = setmetatable({
+    dsEnv = setmetatable({
         _VERSION="Luau",
         io=nil, os=_DS_OS, debug=_dsDebugProxy, string=_dsStrProxy, dofile=nil, loadfile=nil,
         require=nil, package=nil, socket=nil, ffi=nil,
-        collectgarbage=nil, newproxy=newproxy,
+        collectgarbage=nil,
+        getfenv = function(target)
+            if typeFunction(target) == "function" then
+                local _ok, _res = pcallFunction(getfenv, target)
+                if _ok and typeFunction(_res) == "table" and _res ~= _G then return _res end
+                return dsEnv
+            end
+            return dsEnv
+        end,
+        setfenv = function(target, tbl)
+            if typeFunction(tbl) ~= "table" then errorFunction("invalid argument #2 to 'setfenv' (table expected)", 2) end
+            if typeFunction(target) == "function" and not _dsIsProtected(target) then pcallFunction(setfenv, target, tbl) end
+            return target
+        end,
+        newproxy=newproxy,
         pcall = function(f, ...)
             local override = rawget(_G, "_bypassPcall")
             local res

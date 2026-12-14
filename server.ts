@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { Server } from 'node:http';
@@ -30,18 +33,43 @@ interface RuntimeState {
   last_action_at: string | null;
 }
 
+function isDirWritable(dirPath: string): boolean {
+  try {
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const BASE_DIR = path.dirname(__filename);
+const BASE_WRITABLE = isDirWritable(BASE_DIR);
+const RUNTIME_BASE_DIR = BASE_WRITABLE ? BASE_DIR : path.join(os.tmpdir(), 'kenv1_runtime');
+if (!BASE_WRITABLE) {
+  try {
+    fs.mkdirSync(RUNTIME_BASE_DIR, { recursive: true });
+  } catch {
+    // ignore
+  }
+}
 const DIST_DIR = path.resolve(BASE_DIR, 'dist');
 const BOT_FILE = path.join(BASE_DIR, 'bot.py');
-const LUNE_BIN = path.join(BASE_DIR, '.tools', 'lune-0.10.5', 'lune');
-const DEPS_DIR = path.join(BASE_DIR, 'deps');
-const CONTROL_STATE_FILE = path.join(BASE_DIR, '.bot_control_state.json');
-const ENV_FILE = path.join(BASE_DIR, '.env');
+const TOOLS_DIR = path.join(RUNTIME_BASE_DIR, '.tools');
+const PYTHON_INSTALL_DIR = path.join(TOOLS_DIR, 'python');
+const LUNE_BIN = path.join(TOOLS_DIR, 'lune-0.10.5', 'lune');
+const BASE_LUNE_BIN = path.join(BASE_DIR, '.tools', 'lune-0.10.5', 'lune');
+const DEPS_DIR = path.join(RUNTIME_BASE_DIR, 'deps');
+const BASE_DEPS_DIR = path.join(BASE_DIR, 'deps');
+const CONTROL_STATE_FILE = path.join(RUNTIME_BASE_DIR, '.bot_control_state.json');
+const BASE_ENV_FILE = path.join(BASE_DIR, '.env');
+const RUNTIME_ENV_FILE = path.join(RUNTIME_BASE_DIR, '.env');
 const BANNER = 'kenV1 | envlogger';
 const MIN_BACKOFF_MS = 2000;
 const MAX_BACKOFF_MS = 60000;
 const MAX_LOGS = 150;
+const PORTABLE_PYTHON_RELEASE = '20261211';
+const PORTABLE_PYTHON_VERSION = '3.12.16';
 
 const INITIAL_EXTERNAL_ENV: Record<string, string> = {};
 for (const [k, v] of Object.entries(process.env)) {
@@ -67,11 +95,11 @@ function maskToken(token: string): string | null {
   return '••••';
 }
 
-function readDotenvFile(): Record<string, string> {
+function readSingleDotenv(filePath: string): Record<string, string> {
   const values: Record<string, string> = {};
   let rawText = '';
   try {
-    rawText = fs.readFileSync(ENV_FILE, 'utf8');
+    rawText = fs.readFileSync(filePath, 'utf8');
   } catch {
     return values;
   }
@@ -93,6 +121,18 @@ function readDotenvFile(): Record<string, string> {
   return values;
 }
 
+function readDotenvFile(): Record<string, string> {
+  const baseValues = readSingleDotenv(BASE_ENV_FILE);
+  if (RUNTIME_ENV_FILE === BASE_ENV_FILE) {
+    return baseValues;
+  }
+  return { ...baseValues, ...readSingleDotenv(RUNTIME_ENV_FILE) };
+}
+
+function writableEnvFile(): string {
+  return BASE_WRITABLE ? BASE_ENV_FILE : RUNTIME_ENV_FILE;
+}
+
 function writeDiscordTokenToDotenv(token: string): void {
   const cleaned = token.trim();
   if (cleaned.length > 512 || /\s/.test(cleaned)) {
@@ -100,10 +140,11 @@ function writeDiscordTokenToDotenv(token: string): void {
   }
   const escaped = cleaned.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const newLine = `DISCORD_TOKEN="${escaped}"`;
+  const targetEnvFile = writableEnvFile();
 
   let existingLines: string[] = [];
   try {
-    existingLines = fs.readFileSync(ENV_FILE, 'utf8').split(/\r?\n/);
+    existingLines = fs.readFileSync(targetEnvFile, 'utf8').split(/\r?\n/);
     if (existingLines.length > 0 && existingLines[existingLines.length - 1] === '') {
       existingLines.pop();
     }
@@ -128,7 +169,8 @@ function writeDiscordTokenToDotenv(token: string): void {
   if (!replaced) {
     updatedLines.push(newLine);
   }
-  fs.writeFileSync(ENV_FILE, `${updatedLines.join('\n')}\n`, 'utf8');
+  fs.mkdirSync(path.dirname(targetEnvFile), { recursive: true });
+  fs.writeFileSync(targetEnvFile, `${updatedLines.join('\n')}\n`, 'utf8');
 }
 
 function resolveTokenMetadata(
@@ -196,9 +238,15 @@ function saveControlState(botEnabled: boolean): void {
   }
 }
 
-function detectPythonVersion(): { available: boolean; versionLabel: string } {
+interface PythonRuntimeInfo {
+  available: boolean;
+  executable: string | null;
+  versionLabel: string;
+}
+
+function probePythonCandidate(candidate: string): { ok: boolean; versionLabel: string } {
   try {
-    const res = spawnSync('python3', ['--version'], {
+    const res = spawnSync(candidate, ['--version'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
       timeout: 3000,
@@ -206,19 +254,113 @@ function detectPythonVersion(): { available: boolean; versionLabel: string } {
     });
     if (res.status === 0) {
       const text = `${res.stdout ?? ''} ${res.stderr ?? ''}`.trim();
-      const match = text.match(/Python\s+([^\s]+)/i);
-      return { available: true, versionLabel: match ? match[1] : text || 'python3' };
+      const match = text.match(/Python\s+(3\.[^\s]+)/i);
+      if (match) {
+        return { ok: true, versionLabel: match[1] };
+      }
     }
   } catch {
-    // python3 not available
+    // candidate not available
   }
-  return { available: false, versionLabel: 'Node.js runtime (tanpa Python)' };
+  return { ok: false, versionLabel: '' };
+}
+
+function detectPythonRuntime(): PythonRuntimeInfo {
+  const candidates = [
+    (process.env.PYTHON_BIN ?? '').trim(),
+    path.join(PYTHON_INSTALL_DIR, 'bin', 'python3'),
+    path.join(BASE_DIR, '.tools', 'python', 'bin', 'python3'),
+    path.join(os.tmpdir(), 'kenv1_runtime', '.tools', 'python', 'bin', 'python3'),
+    'python3',
+    '/usr/bin/python3',
+    '/usr/local/bin/python3',
+    'python',
+  ];
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    const probed = probePythonCandidate(cand);
+    if (probed.ok) {
+      const isPortable = cand.includes(`${path.sep}python${path.sep}bin${path.sep}`);
+      return {
+        available: true,
+        executable: cand,
+        versionLabel: isPortable ? `${probed.versionLabel} (portabel)` : probed.versionLabel,
+      };
+    }
+  }
+  return {
+    available: false,
+    executable: null,
+    versionLabel: process.platform === 'linux' ? 'Menyiapkan Python portabel...' : 'Runtime Python tidak tersedia',
+  };
+}
+
+function activeLuneBin(): string {
+  for (const cand of [LUNE_BIN, BASE_LUNE_BIN]) {
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      if (fs.statSync(cand).isFile()) return cand;
+    } catch {
+      // try next
+    }
+  }
+  return LUNE_BIN;
 }
 
 function luneReady(): boolean {
+  for (const cand of [LUNE_BIN, BASE_LUNE_BIN]) {
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      if (fs.statSync(cand).isFile()) return true;
+    } catch {
+      // try next
+    }
+  }
+  return false;
+}
+
+function activeDepsDir(): string {
+  if (fs.existsSync(DEPS_DIR)) return DEPS_DIR;
+  if (fs.existsSync(BASE_DEPS_DIR)) return BASE_DEPS_DIR;
+  return DEPS_DIR;
+}
+
+function buildPythonEnv(baseEnv: Record<string, string>, pyExec: string | null): Record<string, string> {
+  const env: Record<string, string> = {
+    ...baseEnv,
+    PYTHONUNBUFFERED: '1',
+    KENV1_RUNTIME_DIR: RUNTIME_BASE_DIR,
+    KENV1_DEPS_DIR: activeDepsDir(),
+    KENV1_LUNE_BIN: activeLuneBin(),
+  };
+  const deps = env.KENV1_DEPS_DIR;
+  env.PYTHONPATH = env.PYTHONPATH ? `${deps}${path.delimiter}${env.PYTHONPATH}` : deps;
+  if (pyExec && path.isAbsolute(pyExec)) {
+    const binDir = path.dirname(pyExec);
+    env.PATH = env.PATH ? `${binDir}${path.delimiter}${env.PATH}` : binDir;
+  }
+  return env;
+}
+
+function checkPythonDepsReady(pyExec: string | null): boolean {
+  if (!pyExec || !luneReady()) {
+    return false;
+  }
   try {
-    fs.accessSync(LUNE_BIN, fs.constants.X_OK);
-    return fs.statSync(LUNE_BIN).isFile();
+    const res = spawnSync(
+      pyExec,
+      ['-c', 'import discord, aiohttp, lupa; assert hasattr(discord, "Intents") and hasattr(aiohttp, "ClientSession") and hasattr(lupa, "LuaRuntime")'],
+      {
+        cwd: BASE_DIR,
+        env: buildPythonEnv(loadLocalEnvironment(), pyExec),
+        stdio: ['ignore', 'ignore', 'ignore'],
+        timeout: 10000,
+        shell: false,
+      },
+    );
+    return res.status === 0;
   } catch {
     return false;
   }
@@ -249,7 +391,7 @@ function clearLogs(): void {
 }
 
 loadLocalEnvironment();
-const pythonInfo = detectPythonVersion();
+let pythonInfo: PythonRuntimeInfo = detectPythonRuntime();
 const hasBotFile = fs.existsSync(BOT_FILE);
 const initialTokenMeta = resolveTokenMetadata();
 let desiredEnabled = loadControlState();
@@ -257,7 +399,7 @@ let desiredEnabled = loadControlState();
 const runtimeState: RuntimeState = {
   bot_enabled: desiredEnabled,
   bot_alive: false,
-  bot_state: pythonInfo.available && hasBotFile ? (desiredEnabled ? 'starting' : 'stopped') : (desiredEnabled ? 'standby' : 'stopped'),
+  bot_state: hasBotFile && (pythonInfo.available || process.platform === 'linux') ? (desiredEnabled ? 'starting' : 'stopped') : (desiredEnabled ? 'standby' : 'stopped'),
   bot_pid: null,
   bot_started_at: null,
   restart_count: 0,
@@ -277,8 +419,9 @@ let respawnTimer: ReturnType<typeof setTimeout> | null = null;
 let shuttingDown = false;
 let authErrorSeen = false;
 let botStartedMono = 0;
-let depsReady = !pythonInfo.available || (fs.existsSync(DEPS_DIR) && luneReady());
+let depsReady = pythonInfo.available ? checkPythonDepsReady(pythonInfo.executable) : false;
 let depsBootstrapping = false;
+let pythonBootstrapPromise: Promise<boolean> | null = null;
 
 function clearRespawnTimer(): void {
   if (respawnTimer !== null) {
@@ -421,11 +564,344 @@ function terminateBotChild(): void {
   runtimeState.bot_user = null;
 }
 
-function ensurePythonDepsThenStart(): void {
-  if (!pythonInfo.available || !hasBotFile || shuttingDown || !desiredEnabled) {
+function detectLinuxLibc(): 'musl' | 'gnu' {
+  try {
+    const report = process.report?.getReport?.() as { header?: { glibcVersionRuntime?: string } } | undefined;
+    if (report?.header?.glibcVersionRuntime) {
+      return 'gnu';
+    }
+  } catch {
+    // ignore report errors
+  }
+  try {
+    const libs = fs.readdirSync('/lib');
+    if (libs.some((entry) => entry.startsWith('ld-musl-'))) {
+      return 'musl';
+    }
+  } catch {
+    // ignore
+  }
+  return 'gnu';
+}
+
+function parseOctal(buf: Buffer, start: number, len: number): number {
+  const raw = buf.subarray(start, start + len).toString('utf8').replace(/\0.*$/, '').trim();
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 8);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function readTarString(buf: Buffer, start: number, len: number): string {
+  const slice = buf.subarray(start, start + len);
+  const nullIdx = slice.indexOf(0);
+  return (nullIdx >= 0 ? slice.subarray(0, nullIdx) : slice).toString('utf8');
+}
+
+function safeResolveInside(baseDir: string, relPath: string): string | null {
+  const normalized = relPath.replace(/^\/+/, '');
+  if (!normalized || normalized === '.') return null;
+  const target = path.resolve(baseDir, normalized);
+  if (target !== baseDir && !target.startsWith(`${baseDir}${path.sep}`)) {
+    throw new Error(`Invalid archive entry path: ${relPath}`);
+  }
+  return target;
+}
+
+function parsePaxAttributes(data: Buffer): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  let offset = 0;
+  while (offset < data.length) {
+    const spaceIdx = data.indexOf(0x20, offset);
+    if (spaceIdx < 0) break;
+    const lenStr = data.subarray(offset, spaceIdx).toString('utf8');
+    const recordLen = Number.parseInt(lenStr, 10);
+    if (!Number.isFinite(recordLen) || recordLen <= 0) break;
+    const recordEnd = Math.min(data.length, offset + recordLen);
+    const body = data.subarray(spaceIdx + 1, recordEnd).toString('utf8').replace(/\n$/, '');
+    const eqIdx = body.indexOf('=');
+    if (eqIdx > 0) {
+      attrs[body.slice(0, eqIdx)] = body.slice(eqIdx + 1);
+    }
+    offset += recordLen;
+  }
+  return attrs;
+}
+
+function extractTarGzNode(archivePath: string, destDir: string): void {
+  const tarBuf = zlib.gunzipSync(fs.readFileSync(archivePath));
+  let offset = 0;
+  let nextLongName: string | null = null;
+  let nextLongLink: string | null = null;
+  let nextPax: Record<string, string> = {};
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+
+    const rawName = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 155);
+    const mode = parseOctal(header, 100, 8);
+    const size = parseOctal(header, 124, 12);
+    const typeFlag = String.fromCharCode(header[156] || 48);
+    const rawLink = readTarString(header, 157, 100);
+
+    const dataStart = offset;
+    const dataEnd = Math.min(tarBuf.length, dataStart + size);
+    const fileData = tarBuf.subarray(dataStart, dataEnd);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'L') {
+      nextLongName = fileData.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'K') {
+      nextLongLink = fileData.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'x') {
+      nextPax = { ...nextPax, ...parsePaxAttributes(fileData) };
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+
+    let entryName = nextPax.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    let linkTarget = nextPax.linkpath ?? nextLongLink ?? rawLink;
+    nextLongName = null;
+    nextLongLink = null;
+    nextPax = {};
+
+    const destPath = safeResolveInside(destDir, entryName);
+    if (!destPath) continue;
+
+    if (typeFlag === '5') {
+      fs.mkdirSync(destPath, { recursive: true });
+      if (mode) {
+        try {
+          fs.chmodSync(destPath, mode & 0o777);
+        } catch {
+          // ignore
+        }
+      }
+    } else if (typeFlag === '2') {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      try {
+        fs.unlinkSync(destPath);
+      } catch {
+        // ignore
+      }
+      fs.symlinkSync(linkTarget, destPath);
+    } else if (typeFlag === '1') {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const resolvedLink = safeResolveInside(destDir, linkTarget);
+      if (resolvedLink && fs.existsSync(resolvedLink)) {
+        try {
+          fs.unlinkSync(destPath);
+        } catch {
+          // ignore
+        }
+        fs.linkSync(resolvedLink, destPath);
+      }
+    } else if (typeFlag === '0' || typeFlag === '\0') {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.writeFileSync(destPath, fileData);
+      if (mode) {
+        try {
+          fs.chmodSync(destPath, mode & 0o777);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function extractTarGz(archivePath: string, destDir: string): void {
+  const tarRes = spawnSync('tar', ['-xzf', archivePath, '-C', destDir], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    timeout: 90000,
+    shell: false,
+  });
+  if (tarRes.status === 0) {
     return;
   }
+  extractTarGzNode(archivePath, destDir);
+}
+
+async function resolvePortablePythonUrls(arch: string, libc: string): Promise<string[]> {
+  const encodedPlus = encodeURIComponent('+');
+  const pinnedName = `cpython-${PORTABLE_PYTHON_VERSION}${encodedPlus}${PORTABLE_PYTHON_RELEASE}-${arch}-unknown-linux-${libc}-install_only.tar.gz`;
+  const urls = [
+    `https://github.com/astral-sh/python-build-standalone/releases/download/${PORTABLE_PYTHON_RELEASE}/${pinnedName}`,
+  ];
+  try {
+    const res = await fetch('https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'kenV1-supervisor' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok) {
+      const json = (await res.json()) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
+      const suffix = `-${arch}-unknown-linux-${libc}-install_only.tar.gz`;
+      const asset = (json.assets ?? []).find(
+        (item) => typeof item.name === 'string' && item.name.startsWith('cpython-3.12.') && item.name.endsWith(suffix),
+      );
+      if (asset?.browser_download_url && !urls.includes(asset.browser_download_url)) {
+        urls.push(asset.browser_download_url);
+      }
+    }
+  } catch {
+    // fallback discovery optional
+  }
+  return urls;
+}
+
+async function downloadToFile(url: string, targetPath: string): Promise<void> {
+  const res = await fetch(url, {
+    redirect: 'follow',
+    headers: { 'User-Agent': 'kenV1-supervisor' },
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status} saat mengunduh ${url}`);
+  }
+  const out = fs.createWriteStream(targetPath);
+  await pipeline(Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream), out);
+}
+
+async function ensurePortablePython(): Promise<boolean> {
+  pythonInfo = detectPythonRuntime();
+  if (pythonInfo.available) {
+    return true;
+  }
+  if (pythonBootstrapPromise) {
+    return pythonBootstrapPromise;
+  }
+
+  pythonBootstrapPromise = (async () => {
+    if (process.platform !== 'linux') {
+      const msg = `Runtime Python tidak ditemukan dan bootstrap otomatis hanya mendukung Linux (saat ini: ${process.platform}).`;
+      appendLog(`[supervisor] ${msg}`, 'supervisor', 'error');
+      runtimeState.bot_state = 'error';
+      runtimeState.last_error = msg;
+      return false;
+    }
+
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    const libc = detectLinuxLibc();
+    const stageDir = path.join(os.tmpdir(), `kenv1_py_stage_${process.pid}_${Date.now()}`);
+    const archivePath = path.join(os.tmpdir(), `kenv1_py_${process.pid}_${Date.now()}.tar.gz`);
+
+    appendLog(
+      `[supervisor] Runtime Python sistem tidak ditemukan; memasang runtime Python 3.12 portabel (${arch}/${libc})...`,
+      'supervisor',
+      'info',
+    );
+    console.log(`[supervisor] Installing portable Python 3.12 (${arch}/${libc}) into ${PYTHON_INSTALL_DIR}...`);
+
+    try {
+      fs.mkdirSync(TOOLS_DIR, { recursive: true });
+      fs.mkdirSync(stageDir, { recursive: true });
+
+      const urls = await resolvePortablePythonUrls(arch, libc);
+      let downloaded = false;
+      let lastErr: unknown = null;
+      for (const url of urls) {
+        try {
+          await downloadToFile(url, archivePath);
+          downloaded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!downloaded) {
+        throw lastErr instanceof Error ? lastErr : new Error('Gagal mengunduh arsip Python portabel.');
+      }
+
+      extractTarGz(archivePath, stageDir);
+      const extractedRoot = path.join(stageDir, 'python');
+      const extractedPy = path.join(extractedRoot, 'bin', 'python3');
+      if (!fs.existsSync(extractedPy)) {
+        throw new Error('Arsip Python portabel tidak berisi bin/python3.');
+      }
+
+      fs.rmSync(PYTHON_INSTALL_DIR, { recursive: true, force: true });
+      try {
+        fs.renameSync(extractedRoot, PYTHON_INSTALL_DIR);
+      } catch {
+        fs.cpSync(extractedRoot, PYTHON_INSTALL_DIR, { recursive: true, verbatimSymlinks: true });
+      }
+      try {
+        fs.chmodSync(path.join(PYTHON_INSTALL_DIR, 'bin', 'python3'), 0o755);
+      } catch {
+        // ignore
+      }
+
+      pythonInfo = detectPythonRuntime();
+      if (!pythonInfo.available || !pythonInfo.executable) {
+        throw new Error('Python portabel selesai diekstrak tetapi gagal dijalankan.');
+      }
+      depsReady = checkPythonDepsReady(pythonInfo.executable);
+      appendLog(`[supervisor] Runtime Python ${pythonInfo.versionLabel} siap digunakan.`, 'supervisor', 'info');
+      console.log(`[supervisor] Portable Python ready: ${pythonInfo.executable} (${pythonInfo.versionLabel})`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendLog(`[supervisor] Gagal memasang Python portabel: ${msg}`, 'supervisor', 'error');
+      console.error(`[supervisor] Portable Python install failed: ${msg}`);
+      pythonInfo = {
+        available: false,
+        executable: null,
+        versionLabel: 'Gagal memasang Python portabel',
+      };
+      runtimeState.bot_state = 'error';
+      runtimeState.last_error = `Gagal memasang runtime Python portabel: ${msg}`;
+      return false;
+    } finally {
+      fs.rmSync(archivePath, { force: true });
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      pythonBootstrapPromise = null;
+    }
+  })();
+
+  return pythonBootstrapPromise;
+}
+
+function ensurePythonAndStart(): void {
+  if (!hasBotFile || shuttingDown || !desiredEnabled) {
+    return;
+  }
+  if (pythonInfo.available && pythonInfo.executable) {
+    ensurePythonDepsThenStart();
+    return;
+  }
+  void ensurePortablePython().then((ok) => {
+    if (ok && desiredEnabled && !shuttingDown) {
+      ensurePythonDepsThenStart();
+    }
+  });
+}
+
+function ensurePythonDepsThenStart(): void {
+  if (!hasBotFile || shuttingDown || !desiredEnabled) {
+    return;
+  }
+  if (!pythonInfo.available || !pythonInfo.executable) {
+    ensurePythonAndStart();
+    return;
+  }
+  const pyExec = pythonInfo.executable;
   if (depsReady) {
+    spawnBotChild();
+    return;
+  }
+  if (checkPythonDepsReady(pyExec)) {
+    depsReady = true;
     spawnBotChild();
     return;
   }
@@ -433,9 +909,9 @@ function ensurePythonDepsThenStart(): void {
   depsBootstrapping = true;
   appendLog('[supervisor] Memeriksa dan memulihkan dependensi Python / Lune...', 'supervisor', 'info');
 
-  const prep = spawn('python3', ['-u', '-c', 'import main; main.ensure_runtime_dependencies()'], {
+  const prep = spawn(pyExec, ['-u', '-c', 'import main; main.ensure_runtime_dependencies()'], {
     cwd: BASE_DIR,
-    env: { ...loadLocalEnvironment(), PYTHONUNBUFFERED: '1' },
+    env: buildPythonEnv(loadLocalEnvironment(), pyExec),
     stdio: ['ignore', 'pipe', 'pipe'],
     shell: false,
   });
@@ -452,25 +928,42 @@ function ensurePythonDepsThenStart(): void {
   prep.stdout?.on('data', handleChunk);
   prep.stderr?.on('data', handleChunk);
 
-  prep.on('close', () => {
+  prep.on('close', (code) => {
     depsBootstrapping = false;
-    depsReady = true;
-    if (desiredEnabled && !shuttingDown && !botProc) {
-      spawnBotChild();
+    depsReady = checkPythonDepsReady(pyExec);
+    if (depsReady) {
+      if (desiredEnabled && !shuttingDown && !botProc) {
+        spawnBotChild();
+      }
+      return;
+    }
+    const errMsg = `Dependensi Python/Lune belum siap (kode ${code ?? 'unknown'}). Mencoba ulang...`;
+    appendLog(`[supervisor] ${errMsg}`, 'supervisor', 'error');
+    runtimeState.bot_state = 'error';
+    runtimeState.last_error = errMsg;
+    if (desiredEnabled && !shuttingDown) {
+      clearRespawnTimer();
+      respawnTimer = setTimeout(() => {
+        respawnTimer = null;
+        ensurePythonDepsThenStart();
+      }, MIN_BACKOFF_MS);
     }
   });
   prep.on('error', (err) => {
     depsBootstrapping = false;
-    depsReady = true;
+    depsReady = checkPythonDepsReady(pyExec);
     appendLog(`[supervisor] Peringatan persiapan dependensi: ${err.message}`, 'supervisor', 'warn');
-    if (desiredEnabled && !shuttingDown && !botProc) {
+    if (depsReady && desiredEnabled && !shuttingDown && !botProc) {
       spawnBotChild();
+    } else if (desiredEnabled && !shuttingDown) {
+      runtimeState.bot_state = 'error';
+      runtimeState.last_error = `Gagal menyiapkan dependensi Python: ${err.message}`;
     }
   });
 }
 
 function spawnBotChild(): void {
-  if (!pythonInfo.available || !hasBotFile || shuttingDown || !desiredEnabled) {
+  if (!pythonInfo.available || !pythonInfo.executable || !hasBotFile || shuttingDown || !desiredEnabled) {
     return;
   }
   if (botProc && botProc.exitCode === null) {
@@ -481,15 +974,15 @@ function spawnBotChild(): void {
     return;
   }
 
+  const pyExec = pythonInfo.executable;
   const effectiveEnv = loadLocalEnvironment();
   const childEnv: Record<string, string> = {
-    ...effectiveEnv,
+    ...buildPythonEnv(effectiveEnv, pyExec),
     KENV1_SUPERVISOR_SUBPROCESS: '1',
-    PYTHONUNBUFFERED: '1',
   };
   const tokenMeta = resolveTokenMetadata();
 
-  const proc = spawn('python3', ['-u', BOT_FILE], {
+  const proc = spawn(pyExec, ['-u', BOT_FILE], {
     cwd: BASE_DIR,
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -629,6 +1122,10 @@ function spawnBotChild(): void {
   });
 }
 
+function canRunOrBootstrapBot(): boolean {
+  return hasBotFile && (pythonInfo.available || process.platform === 'linux');
+}
+
 function controlStart(actionLabel = 'Nyalakan Bot') {
   desiredEnabled = true;
   saveControlState(true);
@@ -639,11 +1136,11 @@ function controlStart(actionLabel = 'Nyalakan Bot') {
   runtimeState.last_action_at = nowUtc();
   runtimeState.last_error = null;
 
-  if (pythonInfo.available && hasBotFile) {
+  if (canRunOrBootstrapBot()) {
     if (!botProc || botProc.exitCode !== null) {
       runtimeState.bot_state = 'starting';
       appendLog('[supervisor] Menyalakan proses bot...', 'supervisor', 'info');
-      ensurePythonDepsThenStart();
+      ensurePythonAndStart();
     }
   } else {
     runtimeState.bot_state = 'standby';
@@ -682,17 +1179,17 @@ function controlRestart() {
   authErrorSeen = false;
   runtimeState.bot_enabled = true;
   runtimeState.bot_alive = false;
-  runtimeState.bot_state = pythonInfo.available && hasBotFile ? 'restarting' : 'standby';
+  runtimeState.bot_state = canRunOrBootstrapBot() ? 'restarting' : 'standby';
   runtimeState.restart_count += 1;
   runtimeState.last_error = null;
   runtimeState.last_action = 'Restart Bot';
   runtimeState.last_action_at = nowUtc();
   runtimeState.bot_user = null;
 
-  if (pythonInfo.available && hasBotFile) {
+  if (canRunOrBootstrapBot()) {
     appendLog('[supervisor] Merestart proses bot atas permintaan web console...', 'supervisor', 'info');
     terminateBotChild();
-    ensurePythonDepsThenStart();
+    ensurePythonAndStart();
   } else {
     appendLog('[supervisor] Restart konsol web (mode Node.js standby).', 'supervisor', 'info');
   }
@@ -722,13 +1219,13 @@ function controlSetToken(token: string) {
     'info',
   );
 
-  if (desiredEnabled && pythonInfo.available && hasBotFile) {
+  if (desiredEnabled && canRunOrBootstrapBot()) {
     runtimeState.restart_count += 1;
     runtimeState.bot_alive = false;
     runtimeState.bot_state = 'restarting';
     runtimeState.bot_user = null;
     terminateBotChild();
-    ensurePythonDepsThenStart();
+    ensurePythonAndStart();
   }
   return buildStatusPayload();
 }
@@ -960,13 +1457,13 @@ process.on('SIGTERM', shutdown);
 appendLog('[supervisor] Web console aktif dan siap digunakan.', 'supervisor', 'info');
 startServers();
 
-if (pythonInfo.available && hasBotFile) {
+if (canRunOrBootstrapBot()) {
   if (desiredEnabled) {
-    ensurePythonDepsThenStart();
+    ensurePythonAndStart();
   }
 } else {
   appendLog(
-    '[supervisor] Runtime Python tidak ditemukan di kontainer Node.js; konsol web berjalan dalam mode standby.',
+    '[supervisor] Runtime Python tidak ditemukan dan platform bukan Linux; konsol web berjalan dalam mode standby.',
     'supervisor',
     'warn',
   );

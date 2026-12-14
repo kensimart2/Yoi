@@ -362,13 +362,20 @@ do
         end
 
         if type(debug) == "table" then
-            -- debug.info (Roblox executor — returns string directly)
+            -- debug.info (Roblox executor — preserves all return values, sanitizing strings)
             local _orig_info = rawget(debug, "info")
             if type(_orig_info) == "function" then
+                local _upk_dbg = unpack or table.unpack
+                local _pk_dbg = table.pack or function(...) return {n = select("#", ...), ...} end
                 rawset(debug, "info", function(fn, what, ...)
-                    local ok, res = pcall(_orig_info, fn, what, ...)
-                    if not ok then return nil end
-                    return _src_safe(res)
+                    local res = _pk_dbg(pcall(_orig_info, fn, what, ...))
+                    if not res[1] or res.n <= 1 then return nil end
+                    for idx = 2, res.n do
+                        if type(res[idx]) == "string" then
+                            res[idx] = _src_safe(res[idx])
+                        end
+                    end
+                    return _upk_dbg(res, 2, res.n)
                 end)
             end
 
@@ -565,6 +572,13 @@ makereadonly     = nil
 rawequal         = rawequal  -- keep standard Lua globals untouched
 
 do
+    local _native_bit32 = bit32 or rawget(_G, "bit32")
+    if type(_native_bit32) == "table" and type(_native_bit32.bxor) == "function" and type(_native_bit32.band) == "function" then
+        bit32 = table.clone(_native_bit32)
+        if not bit32.rol then bit32.rol = bit32.lrotate end
+        if not bit32.ror then bit32.ror = bit32.rrotate end
+        bit = bit32
+    else
     local _fl = math.floor
     local _u32 = function(n) return _fl(n or 0) % 4294967296 end
     local _b2  = load("local a,b=...;a=a&0xFFFFFFFF;b=b&0xFFFFFFFF;return a&b")
@@ -635,6 +649,10 @@ do
     }
     bit32.rol = bit32.lrotate
     bit32.ror = bit32.rrotate
+    bit = bit32
+    rawset(_G, "bit32", bit32)
+    rawset(_G, "bit", bit32)
+    end
 end
 
 local _ROBLOX_MEMBERS = {
@@ -6858,6 +6876,7 @@ do
             return _prev_typeof_buf(v)
         end
     end
+    rawset(_G, "buffer", buffer)
 
     table.create   = table.create   or function(n, v) local t={} for i=1,n do t[i]=v end return t end
     table.find     = table.find     or function(t, v, i)
@@ -7360,8 +7379,14 @@ do
     end
     getfunctionhash = function(fn)
         if type(fn) == "function" then
-            local ok, bc = pcall(string.dump, fn)
-            if ok then return _fnv_hex(bc, "fn") end
+            local ok, bc = pcall(string.dump, fn, true)
+            if ok and type(bc) == "string" then return _fnv_hex(bc, "fn") end
+            local np, iv = 0, false
+            if _native_debug and type(_native_debug.info) == "function" then
+                local okA, pA, pV = pcall(_native_debug.info, fn, "a")
+                if okA then np = tonumber(pA) or 0; iv = pV == true end
+            end
+            return _fnv_hex("L:" .. tostring(np) .. ":" .. tostring(iv), "fn")
         end
         return _fnv_hex(tostring(fn), "fn")
     end
@@ -16006,14 +16031,19 @@ do
     end
 
     if not PhysicalProperties then
+        local function _clampPhys(v, lo, hi)
+            if v ~= v or v < lo then return lo end
+            if v > hi then return hi end
+            return v
+        end
         PhysicalProperties = {
             new = function(d, friction, elasticity, fw, ew)
                 return _mkt("PhysicalProperties", {
-                    Density=(tonumber(d) or 0.7),
-                    Friction=(tonumber(friction) or 0.3),
-                    Elasticity=(tonumber(elasticity) or 0.5),
-                    FrictionWeight=(tonumber(fw) or 1),
-                    ElasticityWeight=(tonumber(ew) or 1),
+                    Density=_clampPhys(tonumber(d) or 0.7, 0.01, 100),
+                    Friction=_clampPhys(friction ~= nil and (tonumber(friction) or 0.3) or 0.3, 0, 2),
+                    Elasticity=_clampPhys(elasticity ~= nil and (tonumber(elasticity) or 0.5) or 0.5, 0, 1),
+                    FrictionWeight=_clampPhys(fw ~= nil and (tonumber(fw) or 1) or 1, 0, 100),
+                    ElasticityWeight=_clampPhys(ew ~= nil and (tonumber(ew) or 1) or 1, 0, 100),
                 })
             end,
         }
@@ -16423,6 +16453,11 @@ do
             if dt < 0 then dt = 0 end
             _sim_clock = _sim_clock + dt
             _advance_active_tweens()
+            local q = _deferred_queue
+            _deferred_queue = {}
+            for i = 1, #q do
+                local fn = q[i]; if type(fn) == "function" then pcall(fn) end
+            end
             return dt
         end
         task.spawn = function(f, ...)
@@ -19252,8 +19287,13 @@ do
     end
 
     do
+        local function _clampPhys2(v, lo, hi)
+            if v ~= v or v < lo then return lo end
+            if v > hi then return hi end
+            return v
+        end
         if type(_G.PhysicalProperties) == "table" then
-            _G.PhysicalProperties.new = _G.PhysicalProperties.new or function(d, f, e, fw, ew)
+            _G.PhysicalProperties.new = function(d, f, e, fw, ew)
                 if type(d) == "table" then
                     return setmetatable({ Density=0.7, Friction=0.3, Elasticity=0.5,
                         FrictionWeight=1, ElasticityWeight=1 },
@@ -19261,11 +19301,11 @@ do
                           __tostring=function() return "PhysicalProperties" end })
                 end
                 return setmetatable({
-                    Density=tonumber(d) or 0.7,
-                    Friction=tonumber(f) or 0.3,
-                    Elasticity=tonumber(e) or 0.5,
-                    FrictionWeight=tonumber(fw) or 1,
-                    ElasticityWeight=tonumber(ew) or 1,
+                    Density=_clampPhys2(tonumber(d) or 0.7, 0.01, 100),
+                    Friction=_clampPhys2(f ~= nil and (tonumber(f) or 0.3) or 0.3, 0, 2),
+                    Elasticity=_clampPhys2(e ~= nil and (tonumber(e) or 0.5) or 0.5, 0, 1),
+                    FrictionWeight=_clampPhys2(fw ~= nil and (tonumber(fw) or 1) or 1, 0, 100),
+                    ElasticityWeight=_clampPhys2(ew ~= nil and (tonumber(ew) or 1) or 1, 0, 100),
                 }, { __type="PhysicalProperties", __metatable="PhysicalProperties",
                     __tostring=function() return "PhysicalProperties" end })
             end
@@ -20582,6 +20622,26 @@ do
         make_service_proxy("SoundService", _fake_services.SoundService, {
             ClassName = "SoundService", DistanceFactor = 1,
             GetMixerTime = function() return os.clock() end,
+            SetListener = function(_self, listenerType, _listener)
+                local tp = (typeof and typeof(listenerType)) or type(listenerType)
+                local valid = false
+                if tp == "EnumItem" and tostring(listenerType):find("ListenerType", 1, true) then
+                    valid = true
+                elseif tp == "number" and (listenerType == 0 or listenerType == 1 or listenerType == 2 or listenerType == 3) then
+                    valid = true
+                elseif tp == "string" and (listenerType == "Camera" or listenerType == "CFrame" or listenerType == "ObjectPosition" or listenerType == "ObjectCFrame") then
+                    valid = true
+                end
+                if not valid then
+                    local rbxType = tp == "boolean" and "bool"
+                        or (tp == "nil" and "null")
+                        or (tp == "number" and "double")
+                        or (tp == "EnumItem" and "Token")
+                        or tp
+                    error("Unable to cast " .. rbxType .. " to ListenerType", 0)
+                end
+            end,
+            GetListener = function() return Enum.ListenerType.Camera, nil end,
         })
         make_service_proxy("GuiService", _fake_services.GuiService, {
             ClassName = "GuiService",
@@ -20620,7 +20680,7 @@ do
         })
         rawset(_G, "workspace", semantic_services.Workspace)
         local game_mt = {
-            __metatable = "Instance",
+            __metatable = "The metatable is locked",
             __index = function(_, key)
                 if key == "GetService" then
                     return function(_, name)
@@ -20696,6 +20756,9 @@ do
                 table = rawget(_G, "table") or table,
                 utf8 = rawget(_G, "utf8") or utf8,
                 debug = rawget(_G, "debug") or debug,
+                bit32 = bit32 or rawget(_G, "bit32"),
+                bit = bit or bit32 or rawget(_G, "bit32"),
+                buffer = buffer or rawget(_G, "buffer"),
                 task = rawget(_G, "task") or task,
                 print = print,
                 warn = warn,
@@ -20809,20 +20872,25 @@ do
                 final_env.setfenv = function(fn)
                     error("'setfenv' cannot change environment of given object", 2)
                 end
-                final_env.debug = final_env.debug or {}
+                local _orig_dbg_src = _native_debug or final_env.debug
+                local _orig_dbg_info = type(_orig_dbg_src) == "table" and _orig_dbg_src.info or nil
+                local _cloned_dbg = {}
+                if type(_orig_dbg_src) == "table" then
+                    for _dk, _dv in pairs(_orig_dbg_src) do _cloned_dbg[_dk] = _dv end
+                end
+                final_env.debug = _cloned_dbg
                 final_env.debug.getinfo = function(fn)
                     local _is_native = false
                     for _, _candidate in ipairs({math.abs, string.byte, table.sort, coroutine.resume}) do if fn == _candidate then _is_native = true; break end end
                     if fn == final_env.getgenv then _is_native = true end
                     return {what = _is_native and "C" or "Lua", source = _is_native and "=[C]" or "=[Lua]"}
                 end
-                final_env.debug.info = function(subject, options)
+                final_env.debug.info = function(subject, options, maybeOpts)
                     local _upk = unpack or table.unpack
-                    local opts = type(options) == "string" and options or "s"
-                    local function _isInternalDbgSrc(src)
-                        if type(src) ~= "string" then return false end
-                        local lo = src:lower()
-                        return src == "[C]" or src == "@engine" or src == "engine"
+                    local function _isInternalDbgSrc(s)
+                        if type(s) ~= "string" then return false end
+                        local lo = s:lower()
+                        return s == "[C]" or s == "@engine" or s == "engine"
                             or lo:find("bypass", 1, true) ~= nil
                             or lo:find("dumper", 1, true) ~= nil
                             or lo:find("lune_sandbox", 1, true) ~= nil
@@ -20831,25 +20899,54 @@ do
                             or lo:find("/home/", 1, true) ~= nil
                             or lo:find("/nix/", 1, true) ~= nil
                     end
+                    local function _mkSpoof(fn, opts, nameHint)
+                        if opts == "s" then return "[C]" end
+                        local out = {}
+                        for i = 1, #opts do
+                            local ch = string.sub(opts, i, i)
+                            if ch == "s" then out[#out + 1] = "[C]"
+                            elseif ch == "l" then out[#out + 1] = -1
+                            elseif ch == "n" then out[#out + 1] = nameHint or ""
+                            elseif ch == "f" then out[#out + 1] = fn or function() end
+                            elseif ch == "a" then out[#out + 1] = 0; out[#out + 1] = true end
+                        end
+                        return _upk(out)
+                    end
+                    if type(subject) == "thread" then
+                        if type(options) ~= "number" or options < 0 then
+                            error("invalid argument #2 to 'info'", 2)
+                        end
+                        local opts = type(maybeOpts) == "string" and maybeOpts or "s"
+                        if options == 0 then
+                            if subject ~= coroutine.running() and type(_orig_dbg_info) == "function" then
+                                local okS, s0, n0 = pcall(_orig_dbg_info, subject, 0, "sn")
+                                if okS and s0 == "[C]" then
+                                    return _mkSpoof(coroutine.yield, opts, n0 or "yield")
+                                end
+                                if okS and s0 ~= nil and not _isInternalDbgSrc(s0) then
+                                    return _orig_dbg_info(subject, 0, opts)
+                                end
+                            end
+                            return _mkSpoof(final_env.debug.info, opts, "info")
+                        end
+                        if type(_orig_dbg_info) == "function" then
+                            local okS, s = pcall(_orig_dbg_info, subject, options, "s")
+                            if not okS or s == nil then return nil end
+                            if _isInternalDbgSrc(s) then return _mkSpoof(_orig_dbg_info(subject, options, "f"), opts, "") end
+                            return _orig_dbg_info(subject, options, opts)
+                        end
+                        return nil
+                    end
+                    local opts = type(options) == "string" and options or "s"
                     if type(subject) == "number" then
                         if options == nil or options == "f" then return function() end end
-                        if _native_debug and type(_native_debug.info) == "function" then
-                            local src = _native_debug.info(subject == 0 and 0 or (subject + 1), "s")
+                        if type(_orig_dbg_info) == "function" then
+                            local src = _orig_dbg_info(subject == 0 and 0 or (subject + 1), "s")
                             if src == nil then return nil end
                             if _isInternalDbgSrc(src) then
-                                if opts == "s" then return "[C]" end
-                                local out = {}
-                                for i = 1, #opts do
-                                    local ch = string.sub(opts, i, i)
-                                    if ch == "s" then out[#out + 1] = "[C]"
-                                    elseif ch == "l" then out[#out + 1] = -1
-                                    elseif ch == "n" then out[#out + 1] = ""
-                                    elseif ch == "f" then out[#out + 1] = function() end
-                                    elseif ch == "a" then out[#out + 1] = 0; out[#out + 1] = true end
-                                end
-                                return _upk(out)
+                                return _mkSpoof(function() end, opts, subject == 0 and "info" or "")
                             end
-                            return _native_debug.info(subject + 1, opts)
+                            return _orig_dbg_info(subject + 1, opts)
                         end
                         return function() end
                     end
@@ -20870,29 +20967,15 @@ do
                             end
                         end
                         if _is_c then
-                            if opts == "s" then return "[C]" end
-                            local out = {}
-                            for i = 1, #opts do
-                                local ch = string.sub(opts, i, i)
-                                if ch == "s" then out[#out + 1] = "[C]"
-                                elseif ch == "l" then out[#out + 1] = -1
-                                elseif ch == "n" then out[#out + 1] = _is_print and "print" or ""
-                                elseif ch == "f" then out[#out + 1] = subject
-                                elseif ch == "a" then
-                                    out[#out + 1] = 0
-                                    out[#out + 1] = true
-                                end
-                            end
-                            return _upk(out)
+                            return _mkSpoof(subject, opts, _is_print and "print" or "")
                         end
-                        if _native_debug and type(_native_debug.info) == "function" then
-                            local src = _native_debug.info(subject, "s")
+                        if type(_orig_dbg_info) == "function" then
+                            local src = _orig_dbg_info(subject, "s")
                             if _isInternalDbgSrc(src) then
-                                if opts == "s" then return "[C]" end
-                                return "[C]"
+                                return _mkSpoof(subject, opts, "")
                             end
                             if opts ~= "s" then
-                                return _native_debug.info(subject, opts)
+                                return _orig_dbg_info(subject, opts)
                             end
                         end
                         return "[Lua]"
@@ -20937,11 +21020,39 @@ do
                     return _final_ok and _final_value or nil, false
                 end
                 local _final_native_getmetatable = _native_debug and _native_debug.getmetatable
+                local _RBX_LOCKED_TYPES = {
+                    Instance=true, Vector3=true, Vector2=true, Vector3int16=true, Vector2int16=true,
+                    CFrame=true, Color3=true, UDim=true, UDim2=true, RBXScriptSignal=true,
+                    RBXScriptConnection=true, Enum=true, EnumItem=true, Enums=true,
+                    RaycastParams=true, OverlapParams=true, RaycastResult=true, TweenInfo=true,
+                    Random=true, BrickColor=true, Ray=true, Rect=true, Region3=true,
+                    Region3int16=true, NumberRange=true, NumberSequence=true, ColorSequence=true,
+                    Faces=true, Axes=true, PhysicalProperties=true, PathWaypoint=true, Font=true,
+                }
                 final_env.getmetatable = function(object)
+                    local _ok_to, _kind = pcall(_final_base_typeof, object)
+                    if _ok_to then
+                        if _kind == "buffer" then return nil end
+                        if _RBX_LOCKED_TYPES[_kind] then return "The metatable is locked" end
+                    end
                     local _final_meta = _final_raw_meta[object]
                     if _final_meta == nil and type(_final_native_getmetatable) == "function" then pcall(function() _final_meta = _final_native_getmetatable(object) end) end
                     if type(_final_meta) == "table" and rawget(_final_meta, "__metatable") ~= nil then return rawget(_final_meta, "__metatable") end
                     return _final_meta
+                end
+                final_env.rawget = function(t, k)
+                    local _ok_to, _kind = pcall(_final_base_typeof, t)
+                    if t == nil or _final_base_type(t) ~= "table" or (_ok_to and _kind ~= "table") then
+                        error("invalid argument #1 to 'rawget' (table expected, got " .. tostring(_ok_to and _kind or _final_base_type(t)) .. ")", 2)
+                    end
+                    return rawget(t, k)
+                end
+                final_env.rawset = function(t, k, v)
+                    local _ok_to, _kind = pcall(_final_base_typeof, t)
+                    if t == nil or _final_base_type(t) ~= "table" or (_ok_to and _kind ~= "table") then
+                        error("invalid argument #1 to 'rawset' (table expected, got " .. tostring(_ok_to and _kind or _final_base_type(t)) .. ")", 2)
+                    end
+                    return rawset(t, k, v)
                 end
                 final_env.getrawmetatable = function(object)
                     local _final_meta = _final_raw_meta[object]
@@ -21698,7 +21809,22 @@ do
                 end
                 final_env.Random = _final_random
                 final_env.Region3int16 = {new = function(minimum, maximum) return setmetatable({Min=minimum, Max=maximum}, {__type="Region3int16"}) end}
-                final_env.bit32 = final_env.bit32 or {}; final_env.bit32.countrz = function(value) local _n = tonumber(value) or 0; if _n == 0 then return 32 end; local _c = 0; while _n % 2 == 0 do _c = _c + 1; _n = _n / 2 end; return _c end
+                do
+                    local _b32_src = rawget(final_env, "bit32") or bit32 or rawget(_G, "bit32")
+                    local _b32 = {}
+                    if type(_b32_src) == "table" then
+                        for _bk, _bv in pairs(_b32_src) do _b32[_bk] = _bv end
+                    end
+                    if type(_b32.countrz) ~= "function" then
+                        _b32.countrz = function(value) local _n = tonumber(value) or 0; if _n == 0 then return 32 end; local _c = 0; while _n % 2 == 0 do _c = _c + 1; _n = _n / 2 end; return _c end
+                    end
+                    if type(_b32.countlz) ~= "function" then
+                        _b32.countlz = function(value) local _n = math.floor(tonumber(value) or 0) % 4294967296; if _n == 0 then return 32 end; local _c = 0; while _n < 2147483648 do _n = _n * 2; _c = _c + 1 end; return _c end
+                    end
+                    final_env.bit32 = _b32
+                    final_env.bit = _b32
+                    final_env.buffer = rawget(final_env, "buffer") or buffer or rawget(_G, "buffer")
+                end
                 if type(BrickColor) == "table" and type(BrickColor.new) == "function" then
                     final_env.BrickColor = BrickColor
                 else
@@ -21720,6 +21846,7 @@ do
                 final_env.Path2DControlPoint = {new = function(position) return {Position=position} end}
                 _G.__flame_sim_time = tonumber(_G.__flame_sim_time) or 0
                 final_env.tick = function() return _G.__flame_sim_time end
+                local _src_lines_cache
                 final_env.getfunctionhash = function(_hash_fn)
                     if type(_hash_fn) ~= "function" then error("function expected", 2) end
                     local _dump_ok, _dump = pcall(string.dump, _hash_fn, true)
@@ -21727,12 +21854,45 @@ do
                         local _builtin_print = rawget(_G, "print")
                         local _builtin_warn = rawget(_G, "warn")
                         local _builtin_error = rawget(_G, "error")
-                        if _hash_fn == _builtin_print or _hash_fn == _builtin_warn or _hash_fn == _builtin_error then error("native function has no bytecode", 2) end
-                        local _native_info
-                        if _native_debug and type(_native_debug.getinfo) == "function" then pcall(function() _native_info = _native_debug.getinfo(_hash_fn, "S") end) end
-                        if _native_info and _native_info.what == "C" then error("native function has no bytecode", 2) end
-                        local _call_ok, _call_value = pcall(_hash_fn)
-                        _dump = (_call_ok and (type(_call_value) .. ":" .. tostring(_call_value)) or "lua:function")
+                        if _hash_fn == _builtin_print or _hash_fn == _builtin_warn or _hash_fn == _builtin_error or _final_cclosures[_hash_fn] then error("native function has no bytecode", 2) end
+                        local _s_src, _s_line, _nparams, _isvararg = nil, 0, 0, false
+                        local _dbg_info_fn = type(_orig_dbg_info) == "function" and _orig_dbg_info or (_native_debug and _native_debug.info)
+                        if type(_dbg_info_fn) == "function" then
+                            local _ok_i, _rs, _rl, _rp, _rv = pcall(_dbg_info_fn, _hash_fn, "sla")
+                            if _ok_i then
+                                _s_src = _rs
+                                _s_line = tonumber(_rl) or 0
+                                _nparams = tonumber(_rp) or 0
+                                _isvararg = (_rv == true)
+                            end
+                        end
+                        if _s_src == "[C]" or _s_src == "=[C]" then error("native function has no bytecode", 2) end
+                        local _nups = 0
+                        if _native_debug and type(_native_debug.getupvalue) == "function" then
+                            for _ui = 1, 128 do
+                                local _oku, _un = pcall(_native_debug.getupvalue, _hash_fn, _ui)
+                                if not _oku or not _un then break end
+                                _nups = _nups + 1
+                            end
+                        end
+                        local _sig = "L:" .. tostring(_nparams) .. ":" .. tostring(_isvararg) .. ":" .. tostring(_nups)
+                        local _hash_src = (type(prepared) == "string" and prepared) or src
+                        if type(_hash_src) == "string" and _s_line > 0 then
+                            if not _src_lines_cache then
+                                _src_lines_cache = {}
+                                for _ln in (_hash_src .. "\n"):gmatch("(.-)\n") do
+                                    _src_lines_cache[#_src_lines_cache + 1] = _ln
+                                end
+                            end
+                            local _raw_line = _src_lines_cache[_s_line]
+                            if type(_raw_line) == "string" then
+                                local _norm = _raw_line:gsub("^%s*local%s+function%s+[%a_][%w_]*", "function"):gsub("^%s*function%s+[%a_][%w_%.:]*", "function"):gsub("%s+", "")
+                                if _norm:find("function(", 1, true) then
+                                    _sig = _sig .. "|" .. _norm
+                                end
+                            end
+                        end
+                        _dump = _sig
                     end
                     local _parts = {}
                     for _seed = 1, 12 do
@@ -23071,7 +23231,7 @@ do
         for key, value in pairs(_native_debug) do _flame_debug_table[key] = value end
     end
     _flame_debug_table.getinfo = _flame_debug_info
-    _flame_debug_table.info = function() return "[C]" end
+    _flame_debug_table.info = (_flame_chunk_env and type(_flame_chunk_env.debug) == "table" and type(_flame_chunk_env.debug.info) == "function" and _flame_chunk_env.debug.info) or _flame_debug_table.info or function() return "[C]" end
     _flame_debug_table.traceback = function(a, b) local m = type(a) == "thread" and b or a; return (m ~= nil and (tostring(m) .. "\n") or "") .. "stack traceback:\n\t[C]: in ?" end
     _flame_debug_table.getupvalue = function() return nil end
     _flame_debug_table.setupvalue = function() return nil end
@@ -23431,6 +23591,8 @@ do
         env.Random = _flame_random
         env.Region3int16 = _flame_region
         env.bit32 = _flame_bit32
+        env.bit = _flame_bit32
+        env.buffer = rawget(env, "buffer") or buffer or rawget(_G, "buffer")
         env.BrickColor = _flame_brick
         env.getinstances = _G.getinstances
         env.getnilinstances = _G.getnilinstances
@@ -23672,14 +23834,25 @@ do
             _env.Random = {new = rawget(_G, "_kenMakeRandom")}
         end
         _env.Region3int16 = {new = function(minimum, maximum) return _base_setmetatable({Min=minimum, Max=maximum}, {__type="Region3int16"}) end}
-        _env.bit32 = _env.bit32 or {}
-        _env.bit32.countrz = function(value)
-            local number = tonumber(value) or 0
-            if number == 0 then return 32 end
-            local count = 0
-            while number % 2 == 0 do count = count + 1; number = number / 2 end
-            return count
+        if type(rawget(_env, "bit32")) ~= "table" or type(rawget(_env, "bit32").bxor) ~= "function" then
+            local _eb32 = {}
+            local _sb32 = bit32 or rawget(_G, "bit32")
+            if type(_sb32) == "table" then
+                for _bk, _bv in pairs(_sb32) do _eb32[_bk] = _bv end
+            end
+            _env.bit32 = _eb32
         end
+        if type(_env.bit32.countrz) ~= "function" then
+            _env.bit32.countrz = function(value)
+                local number = tonumber(value) or 0
+                if number == 0 then return 32 end
+                local count = 0
+                while number % 2 == 0 do count = count + 1; number = number / 2 end
+                return count
+            end
+        end
+        _env.bit = _env.bit32
+        _env.buffer = rawget(_env, "buffer") or buffer or rawget(_G, "buffer")
         _env.BrickColor = rawget(_G, "BrickColor") or _env.BrickColor
         _env.SecurityCapabilities = {fromCurrent = function() return {} end}
         _env.Path2DControlPoint = {new = function(position) return {Position=position} end}

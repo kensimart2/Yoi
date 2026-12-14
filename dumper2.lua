@@ -819,8 +819,7 @@ do
                 if not _isV3Arg(o) then
                     hostError("invalid argument #1 to 'Dot' (Vector3 expected, got " .. _sandboxTypeof(o) .. ")", _callerErrorLevel(2))
                 end
-                local d = _toF32(self.X * o.X) + _toF32(self.Y * o.Y) + _toF32(self.Z * o.Z)
-                return _toF32(d)
+                return (self.X * o.X) + (self.Y * o.Y) + (self.Z * o.Z)
             end
         end
         if k == "Cross" or k == "cross" then
@@ -831,9 +830,9 @@ do
                 if not _isV3Arg(o) then
                     hostError("invalid argument #1 to 'Cross' (Vector3 expected, got " .. _sandboxTypeof(o) .. ")", _callerErrorLevel(2))
                 end
-                local cx = _toF32(_toF32(self.Y * o.Z) - _toF32(self.Z * o.Y))
-                local cy = _toF32(_toF32(self.Z * o.X) - _toF32(self.X * o.Z))
-                local cz = _toF32(_toF32(self.X * o.Y) - _toF32(self.Y * o.X))
+                local cx = (self.Y * o.Z) - (self.Z * o.Y)
+                local cy = (self.Z * o.X) - (self.X * o.Z)
+                local cz = (self.X * o.Y) - (self.Y * o.X)
                 return _Vector3.new(cx, cy, cz)
             end
         end
@@ -911,11 +910,11 @@ do
         local vx = _toF32(hostTonumber(x) or 0)
         local vy = _toF32(hostTonumber(y) or 0)
         local vz = _toF32(hostTonumber(z) or 0)
-        if vx == 0 then vx = 0 end
-        if vy == 0 then vy = 0 end
-        if vz == 0 then vz = 0 end
         if vx == vx and vy == vy and vz == vz then
-            local key = hostTostring(vx) .. "|" .. hostTostring(vy) .. "|" .. hostTostring(vz)
+            local kx = (vx == 0) and (1 / vx < 0 and "-0" or "0") or hostTostring(vx)
+            local ky = (vy == 0) and (1 / vy < 0 and "-0" or "0") or hostTostring(vy)
+            local kz = (vz == 0) and (1 / vz < 0 and "-0" or "0") or hostTostring(vz)
+            local key = kx .. "|" .. ky .. "|" .. kz
             local cached = _apiRegistry._v3Intern[key]
             if cached ~= nil then return cached end
             local v = _apiRegistry._makeRo({ X = vx, Y = vy, Z = vz }, v3mt)
@@ -1002,7 +1001,7 @@ do
         end
         return a:Dot(b)
     end
-    _Vector3.dot = _Vector3.Dot
+    _Vector3.dot = function(a, b) return _Vector3.Dot(a, b) end
     _Vector3.zero  = _Vector3.new(0, 0, 0)
     _Vector3.one   = _Vector3.new(1, 1, 1)
     _Vector3.xAxis = _Vector3.new(1, 0, 0)
@@ -1323,7 +1322,7 @@ do
             sx * sz - cx * cz * sy, cz * sx + cx * sy * sz, cx * cy,
         })
     end
-    _CFrame.fromEulerAnglesXYZ = _CFrame.Angles
+    _CFrame.fromEulerAnglesXYZ = function(rx, ry, rz) return _CFrame.Angles(rx, ry, rz) end
     _CFrame.fromEulerAnglesYXZ = function(rx, ry, rz)
         rx = hostTonumber(rx) or 0
         ry = hostTonumber(ry) or 0
@@ -1337,8 +1336,8 @@ do
             cy * sx * sz - cz * sy, cy * cz * sx + sy * sz, cx * cy,
         })
     end
-    _CFrame.fromEulerAngles = _CFrame.fromEulerAnglesYXZ
-    _CFrame.fromOrientation = _CFrame.fromEulerAnglesYXZ
+    _CFrame.fromEulerAngles = function(rx, ry, rz) return _CFrame.fromEulerAnglesYXZ(rx, ry, rz) end
+    _CFrame.fromOrientation = function(rx, ry, rz) return _CFrame.fromEulerAnglesYXZ(rx, ry, rz) end
     _CFrame.lookAt = _lookAtMatrix
     _CFrame.lookAlong = function(at, dir, up)
         at = at or _Vector3.zero
@@ -1415,6 +1414,9 @@ do
         end,
         ToHSV = function(self)
             if not _isC3(self) then hostError("Expected ':' not '.' calling member function ToHSV", _callerErrorLevel(2)) end
+            if self.R ~= self.R or self.G ~= self.G or self.B ~= self.B then
+                return 0 / 0, 0 / 0, 0 / 0
+            end
             local maxC = math.max(self.R, self.G, self.B)
             local minC = math.min(self.R, self.G, self.B)
             local d = maxC - minC
@@ -1435,9 +1437,13 @@ do
     }
     _c3Methods.lerp = _c3Methods.Lerp
     for _, fn in hostPairs(_c3Methods) do _cclosureSet[fn] = true end
+    local function _fmtC3Num(n)
+        if n ~= n then return "-nan(ind)" end
+        return string.format("%g", n)
+    end
     c3mt = {
         __type = "Color3",
-        __tostring = function(s) return string.format("%g, %g, %g", s.R, s.G, s.B) end,
+        __tostring = function(s) return _fmtC3Num(s.R) .. ", " .. _fmtC3Num(s.G) .. ", " .. _fmtC3Num(s.B) end,
         __metatable = "The metatable is locked",
         __newindex = _roDatatypeNewindex,
         __len = _apiRegistry._len("Color3"),
@@ -1452,7 +1458,7 @@ do
         end,
     }
     _Color3.new = function(r, g, b)
-        return _apiRegistry._makeRo({ R = _f32(r), G = _f32(g), B = _f32(b) }, c3mt)
+        return _apiRegistry._makeRo({ R = hostTonumber(r) or 0, G = hostTonumber(g) or 0, B = hostTonumber(b) or 0 }, c3mt)
     end
     _Color3.fromRGB = function(r, g, b) return _Color3.new((r or 0) / 255, (g or 0) / 255, (b or 0) / 255) end
     _Color3.fromHSV = function(h, s, v)
@@ -1641,7 +1647,7 @@ do
     _BrickColor.Green    = function() return _BrickColor.new("Bright green") end
     _BrickColor.Blue     = function() return _BrickColor.new("Bright blue") end
     _BrickColor.random   = function() return _makeBC(_bcList[math.random(1, #_bcList)]) end
-    _BrickColor.Random   = _BrickColor.random
+    _BrickColor.Random   = function() return _BrickColor.random() end
 end
 
 local _UDim = {}
@@ -1852,8 +1858,17 @@ do
         end,
     }
     _Region3.new = function(minV, maxV)
-        minV = minV or _Vector3.zero
-        maxV = maxV or _Vector3.zero
+        if minV == nil and maxV == nil then
+            minV = _Vector3.zero
+            maxV = _Vector3.zero
+        else
+            if _sandboxTypeof(minV) ~= "Vector3" then
+                hostError("invalid argument #1 to 'new' (Vector3 expected, got " .. _sandboxTypeof(minV) .. ")", _callerErrorLevel(2))
+            end
+            if _sandboxTypeof(maxV) ~= "Vector3" then
+                hostError("invalid argument #2 to 'new' (Vector3 expected, got " .. _sandboxTypeof(maxV) .. ")", _callerErrorLevel(2))
+            end
+        end
         local cx, cy, cz = (minV.X + maxV.X) * 0.5, (minV.Y + maxV.Y) * 0.5, (minV.Z + maxV.Z) * 0.5
         local sx, sy, sz = math.abs(maxV.X - minV.X), math.abs(maxV.Y - minV.Y), math.abs(maxV.Z - minV.Z)
         return _apiRegistry._makeRo({ CFrame = _CFrame.new(cx, cy, cz), Size = _Vector3.new(sx, sy, sz) }, reg3Mt)
@@ -1922,6 +1937,12 @@ local _NumberSequence = {
             end
             kps = {}
             for i = 1, #a do kps[i] = a[i] end
+        elseif hostType(a) == "table" and _rawMetaMap[a] == _NumberSequenceKeypointMt then
+            if n == 1 then
+                kps = { a, _NumberSequenceKeypoint.new(1, a.Value, a.Envelope) }
+            else
+                kps = { ... }
+            end
         elseif hostType(a) == "number" and hostType(b) == "number" then
             kps = { _NumberSequenceKeypoint.new(0, a), _NumberSequenceKeypoint.new(1, b) }
         elseif hostType(a) == "number" and b == nil then
@@ -1991,29 +2012,85 @@ local _ColorSequence = {
         return _apiRegistry._makeRo({ Keypoints = kps }, _ColorSequenceMt)
     end
 }
-local _PhysicalProperties = {
-    new = function(...)
-        if select("#", ...) == 0 then hostError("missing argument #1 to 'PhysicalProperties.new'", 2) end
-        local d, f, e, fw, ew = ...
-        if d == nil then hostError("invalid argument #1 to 'PhysicalProperties.new'", 2) end
-        local obj = {
-            Density = hostTonumber(d) or 0.7,
-            Friction = f ~= nil and (hostTonumber(f) or 0.3) or 0.3,
-            Elasticity = e ~= nil and (hostTonumber(e) or 0.5) or 0.5,
-            FrictionWeight = fw ~= nil and (hostTonumber(fw) or 1) or 1,
-            ElasticityWeight = ew ~= nil and (hostTonumber(ew) or 1) or 1,
-        }
-        local mt = {
-            __type = "PhysicalProperties",
-            __index = _apiRegistry._roIdx("PhysicalProperties"),
-            __newindex = _roDatatypeNewindex,
-            __len = _apiRegistry._len("PhysicalProperties"),
-            __iter = _apiRegistry._iter("PhysicalProperties"),
-            __metatable = "The metatable is locked",
-        }
-        return _apiRegistry._makeRo(obj, mt)
+local _PhysicalProperties = (function()
+    local _materialPhysProps = {
+        Plastic = { 0.7, 0.3, 0.5, 1, 1 },
+        SmoothPlastic = { 0.7, 0.2, 0.5, 1, 1 },
+        Wood = { 0.35, 0.48, 0.2, 1, 1 },
+        WoodPlanks = { 0.35, 0.48, 0.2, 1, 1 },
+        Metal = { 7.85, 0.4, 0.25, 1, 1 },
+        CorrodedMetal = { 7.85, 0.7, 0.2, 1, 1 },
+        DiamondPlate = { 7.85, 0.35, 0.25, 1, 1 },
+        Foil = { 2.7, 0.25, 0.15, 1, 1 },
+        Grass = { 0.9, 0.7, 0.15, 1, 1 },
+        Ice = { 0.919, 0.02, 0.15, 1, 1 },
+        Brick = { 1.9, 0.8, 0.15, 1, 1 },
+        Sand = { 1.6, 0.7, 0.05, 1, 1 },
+        Fabric = { 0.4, 0.7, 0.05, 1, 1 },
+        Granite = { 2.7, 0.7, 0.2, 1, 1 },
+        Marble = { 2.7, 0.2, 0.3, 1, 1 },
+        Pebble = { 2.4, 0.7, 0.15, 1, 1 },
+        Slate = { 2.7, 0.5, 0.2, 1, 1 },
+        Concrete = { 2.4, 0.7, 0.15, 1, 1 },
+        Neon = { 0.7, 0.3, 0.5, 1, 1 },
+        Glass = { 2.4, 0.1, 0.2, 1, 1 },
+        ForceField = { 0.7, 0.3, 0.5, 1, 1 },
+        Water = { 1.0, 0.3, 0.5, 1, 1 },
+        Air = { 0.01, 0, 0, 1, 1 },
+    }
+    local function _clampPhys(v, lo, hi)
+        if v ~= v or v < lo then return lo end
+        if v > hi then return hi end
+        return v
     end
-}
+    return {
+        new = function(...)
+            if select("#", ...) == 0 then hostError("missing argument #1 to 'PhysicalProperties.new'", 2) end
+            local d, f, e, fw, ew = ...
+            if d == nil then hostError("invalid argument #1 to 'PhysicalProperties.new'", 2) end
+            local dens, fric, elas, fricW, elasW
+            if hostType(d) == "table" and _rawMetaMap[d] and _rawMetaMap[d].__type == "EnumItem" and d:IsA("Material") then
+                local mp = _materialPhysProps[d.Name] or { 0.7, 0.3, 0.5, 1, 1 }
+                dens, fric, elas, fricW, elasW = mp[1], mp[2], mp[3], mp[4], mp[5]
+            else
+                local dn = hostTonumber(d)
+                if dn == nil then
+                    hostError("invalid argument #1 to 'PhysicalProperties.new' (number expected, got " .. _sandboxTypeof(d) .. ")", _callerErrorLevel(2))
+                end
+                dens = _clampPhys(dn, 0.01, 100)
+                fric = _clampPhys(f ~= nil and (hostTonumber(f) or 0.3) or 0.3, 0, 2)
+                elas = _clampPhys(e ~= nil and (hostTonumber(e) or 0.5) or 0.5, 0, 1)
+                fricW = _clampPhys(fw ~= nil and (hostTonumber(fw) or 1) or 1, 0, 100)
+                elasW = _clampPhys(ew ~= nil and (hostTonumber(ew) or 1) or 1, 0, 100)
+            end
+            local obj = {
+                Density = dens,
+                Friction = fric,
+                Elasticity = elas,
+                FrictionWeight = fricW,
+                ElasticityWeight = elasW,
+            }
+            local mt = {
+                __type = "PhysicalProperties",
+                __index = _apiRegistry._roIdx("PhysicalProperties"),
+                __newindex = _roDatatypeNewindex,
+                __len = _apiRegistry._len("PhysicalProperties"),
+                __iter = _apiRegistry._iter("PhysicalProperties"),
+                __metatable = "The metatable is locked",
+                __eq = function(a, b)
+                    return hostType(a) == "table" and hostType(b) == "table"
+                        and a.Density == b.Density and a.Friction == b.Friction
+                        and a.Elasticity == b.Elasticity and a.FrictionWeight == b.FrictionWeight
+                        and a.ElasticityWeight == b.ElasticityWeight
+                end,
+                __tostring = function(s)
+                    return string.format("%g, %g, %g, %g, %g", s.Density, s.Friction, s.Elasticity, s.FrictionWeight, s.ElasticityWeight)
+                end,
+            }
+            return _apiRegistry._makeRo(obj, mt)
+        end
+    }
+end)()
 local _Faces = {
     new = function(...)
         local t = { Top = false, Bottom = false, Left = false, Right = false, Back = false, Front = false }
@@ -3684,12 +3761,14 @@ local function _makeInstanceProxy(className, name, parent, extraProps)
             if hostType(v) == "function" and not _hookCells[v] then
                 local origFn = v
                 local mName = hostTostring(k)
+                local cell = { f = origFn, orig = origFn }
                 local wrappedFn = function(selfArg, ...)
                     if selfArg == nil or not _proxyTypes[selfArg] then
                         hostError("Expected ':' not '.' calling member function " .. mName, 2)
                     end
-                    return origFn(selfArg, ...)
+                    return cell.f(selfArg, ...)
                 end
+                _hookCells[wrappedFn] = cell
                 _cclosureSet[wrappedFn] = true
                 _cclosureNames[wrappedFn] = mName
                 props[k] = wrappedFn
@@ -4208,12 +4287,14 @@ local function _makeInstanceProxy(className, name, parent, extraProps)
         local bm = _baseMethod(key)
         if bm then
             local mName = hostTostring(key)
+            local cell = { f = bm, orig = bm }
             local wrappedBm = function(selfArg, ...)
                 if selfArg == nil or not _proxyTypes[selfArg] then
                     hostError("Expected ':' not '.' calling member function " .. mName, 2)
                 end
-                return bm(selfArg, ...)
+                return cell.f(selfArg, ...)
             end
+            _hookCells[wrappedBm] = cell
             _cclosureSet[wrappedBm] = true
             _cclosureNames[wrappedBm] = mName
             methodCache[key] = wrappedBm
@@ -4279,7 +4360,11 @@ local function _makeInstanceProxy(className, name, parent, extraProps)
         __tostring = function(self)
             local base = _refBaseMap[self] or self
             local p = _proxyProps[base] or props
-            return p.Name or p.ClassName or className
+            local nm = p.Name or p.ClassName or className
+            if hostType(nm) == "string" and nm:match("^DTC%d+$") then
+                return p.ClassName or className
+            end
+            return nm
         end,
         __metatable = "The metatable is locked",
         __len = _apiRegistry._len("Instance"),
@@ -4306,7 +4391,8 @@ local function _makeInstanceProxy(className, name, parent, extraProps)
             local cn = p.ClassName or className
             if key == "ClassName" or _readOnlyProps[key]
                 or (key == "IsLoaded" and (cn == "DataModel" or cn == "Sound"))
-                or (key == "IsPlaying" and (cn == "Sound" or cn == "AnimationTrack")) then
+                or (key == "IsPlaying" and (cn == "Sound" or cn == "AnimationTrack"))
+                or ((key == "Steer" or key == "Throttle") and cn == "SkateboardController") then
                 hostError("Unable to assign property " .. hostTostring(key) .. ". Property is read only", 2)
             end
             if key == "Parent" then
@@ -4625,6 +4711,14 @@ local function _makeInstanceProxy(className, name, parent, extraProps)
             local method = _currentNamecallMethod
             local fn = _origInstLookup(self, method)
             if hostType(fn) == "function" then
+                local cell = _hookCells[fn]
+                if cell then
+                    return cell.f(self, ...)
+                end
+                local hooked = _hookedMap[fn]
+                if hooked then
+                    return hooked(self, ...)
+                end
                 return fn(self, ...)
             end
             return nil
@@ -4699,7 +4793,7 @@ _createInstance = function(className, name, parent, extraProps)
         setDef("GetMarkerReachedSignal", function(_, name) return _makeSignal(hostTostring(name or "MarkerReached")) end)
     elseif className == "Animator" then
         setDef("LoadAnimation", function(_, anim)
-            return _createInstance("AnimationTrack", "AnimationTrack", nil)
+            return _createInstance("AnimationTrack", "AnimationTrack", nil, anim ~= nil and { Animation = anim } or nil)
         end)
         setDef("GetPlayingAnimationTracks", function() return {} end)
     elseif className == "Animation" then
@@ -4805,9 +4899,12 @@ _createInstance = function(className, name, parent, extraProps)
             end
         end)
         setDef("LoadAnimation", function(_, anim)
-            return _createInstance("AnimationTrack", "AnimationTrack", nil)
+            return _createInstance("AnimationTrack", "AnimationTrack", nil, anim ~= nil and { Animation = anim } or nil)
         end)
         setDef("GetPlayingAnimationTracks", function() return {} end)
+    elseif className == "SkateboardController" then
+        setDef("Steer", 0)
+        setDef("Throttle", 0)
     elseif _isClassA(className, "BasePart") then
         setDef("Position", _Vector3.new(0, 0, 0))
         setDef("Size", className == "MeshPart" and _Vector3.new(2, 2, 2) or _Vector3.new(4, 1, 2))
@@ -6365,9 +6462,81 @@ _workspace = _registerService("Workspace", {
         return nil
     end,
     FindPartOnRay = function() return nil, _Vector3.zero, _Vector3.new(0, 1, 0), nil end,
+    FindPartsInRegion3 = function(self, region, ignoreDescendantsInstance, maxParts)
+        if region == nil then return {} end
+        local mt = hostType(region) == "table" and (_rawMetaMap[region] or hostGetmetatable(region))
+        if hostType(mt) ~= "table" or rawget(mt, "__type") ~= "Region3" then
+            hostError("Unable to cast value to Region3", 2)
+        end
+        local op = _OverlapParams.new()
+        op.FilterType = _Enum.RaycastFilterType.Exclude
+        if ignoreDescendantsInstance ~= nil then
+            op.FilterDescendantsInstances = { ignoreDescendantsInstance }
+        end
+        local res = self:GetPartBoundsInBox(region.CFrame, region.Size, op)
+        local cap = hostTonumber(maxParts) or 20
+        if #res > cap then
+            local trimmed = {}
+            for i = 1, cap do trimmed[i] = res[i] end
+            return trimmed
+        end
+        return res
+    end,
+    FindPartsInRegion3WithIgnoreList = function(self, region, ignoreList, maxParts)
+        if region == nil then return {} end
+        local op = _OverlapParams.new()
+        op.FilterType = _Enum.RaycastFilterType.Exclude
+        if hostType(ignoreList) == "table" then
+            op.FilterDescendantsInstances = ignoreList
+        end
+        local res = self:GetPartBoundsInBox(region.CFrame, region.Size, op)
+        local cap = hostTonumber(maxParts) or 20
+        if #res > cap then
+            local trimmed = {}
+            for i = 1, cap do trimmed[i] = res[i] end
+            return trimmed
+        end
+        return res
+    end,
+    FindPartsInRegion3WithWhiteList = function(self, region, whiteList, maxParts)
+        if region == nil then return {} end
+        local op = _OverlapParams.new()
+        op.FilterType = _Enum.RaycastFilterType.Include
+        if hostType(whiteList) == "table" then
+            op.FilterDescendantsInstances = whiteList
+        end
+        local res = self:GetPartBoundsInBox(region.CFrame, region.Size, op)
+        local cap = hostTonumber(maxParts) or 20
+        if #res > cap then
+            local trimmed = {}
+            for i = 1, cap do trimmed[i] = res[i] end
+            return trimmed
+        end
+        return res
+    end,
+    IsRegion3Empty = function(self, region, ignoreDesc)
+        return #self:FindPartsInRegion3(region, ignoreDesc, 1) == 0
+    end,
+    IsRegion3EmptyWithIgnoreList = function(self, region, ignoreList)
+        return #self:FindPartsInRegion3WithIgnoreList(region, ignoreList, 1) == 0
+    end,
 })
 _apiRegistry._varNames[_workspace] = "workspace"
 local _localPlayer
+_apiRegistry._pressedKeys = {}
+_apiRegistry._vimDrivingMove = false
+_apiRegistry._computeKeyMoveDir = function()
+    local mx, mz = 0, 0
+    local pk = _apiRegistry._pressedKeys
+    if pk[_Enum.KeyCode.W] or pk[_Enum.KeyCode.Up] then mz = mz - 1 end
+    if pk[_Enum.KeyCode.S] or pk[_Enum.KeyCode.Down] then mz = mz + 1 end
+    if pk[_Enum.KeyCode.A] or pk[_Enum.KeyCode.Left] then mx = mx - 1 end
+    if pk[_Enum.KeyCode.D] or pk[_Enum.KeyCode.Right] then mx = mx + 1 end
+    if mx == 0 and mz == 0 then
+        return _Vector3.zero
+    end
+    return _Vector3.new(mx, 0, mz).Unit
+end
 do
     local _cam = _createInstance("Camera", "CurrentCamera", _workspace, {
         CFrame = _CFrame.new(0, 10, 0),
@@ -6414,6 +6583,7 @@ do
     _createInstance("Part", "UpperTorso", _character, { Position = _Vector3.new(0, 3.2, 0), Anchored = false })
     local _charHum = _createInstance("Humanoid", "Humanoid", _character)
     _createInstance("Animator", "Animator", _charHum)
+    _createInstance("Animator", "Animator", _character)
     _character.PrimaryPart = _hrp
 
     _localPlayer = _makeInstanceProxy("Player", "Player", nil, {
@@ -6433,11 +6603,15 @@ do
         CharacterAdded = _makeSignal("CharacterAdded"),
     })
     local _playerGui = _createInstance("PlayerGui", "PlayerGui", _localPlayer)
+    _createInstance("ScreenGui", "ScreenGui", _playerGui)
     local _backpack = _createInstance("Backpack", "Backpack", _localPlayer)
     local _playerScripts = _createInstance("PlayerScripts", "PlayerScripts", _localPlayer)
+    local _leaderstats = _createInstance("Folder", "leaderstats", _localPlayer)
+    _createInstance("IntValue", "Points", _leaderstats, { Value = 0 })
     _proxyProps[_localPlayer].PlayerGui = _playerGui
     _proxyProps[_localPlayer].Backpack = _backpack
     _proxyProps[_localPlayer].PlayerScripts = _playerScripts
+    _proxyProps[_localPlayer].leaderstats = _leaderstats
 
     local _Players = _registerService("Players", {
         LocalPlayer = _localPlayer,
@@ -6649,7 +6823,7 @@ _registerService("UserInputService", {
     GetMouseDelta = function() return _Vector2.new(0, 0) end,
     IsKeyDown = function(self, kc)
         if kc == nil then hostError("Argument 1 missing or nil", 2) end
-        return false
+        return _apiRegistry._pressedKeys[kc] == true
     end,
     GetKeysPressed = function() return {} end,
     GetGamepadState = function(self, gt)
@@ -6986,12 +7160,76 @@ _registerService("SoundService", {
     OcclusionEnabled = false,
     ListenerType = _Enum.ListenerType.Camera,
     ListenerCFrame = _CFrame.new(),
+    ListenerObject = nil,
     AmbientReverb = _Enum.ReverbType.NoReverb,
     CharacterSoundsUseNewApi = _Enum.RolloutState.Default,
     PlayLocalSound = function() end,
     GetAudioInstances = function() return {} end,
     GetInputDevices = function() return {} end,
     GetOutputDevices = function() return {} end,
+    GetMixerTime = function() return _simTime + (hostClock() - _startClock) end,
+    SetListener = function(self, listenerType, listener)
+        local validType = nil
+        if hostType(listenerType) == "table" then
+            local mt = _rawMetaMap[listenerType]
+            if mt and mt.__type == "EnumItem" and listenerType.EnumType == _Enum.ListenerType then
+                validType = listenerType
+            end
+        elseif hostType(listenerType) == "number" and _Enum and _Enum.ListenerType then
+            validType = _Enum.ListenerType:FromValue(listenerType)
+        elseif hostType(listenerType) == "string" and _Enum and _Enum.ListenerType then
+            validType = _Enum.ListenerType:FromName(listenerType)
+        end
+        if not validType then
+            local tp = _sandboxTypeof(listenerType)
+            local rbxType = tp == "boolean" and "bool"
+                or (tp == "nil" and "null")
+                or (tp == "number" and "double")
+                or (tp == "EnumItem" and "Token")
+                or tp
+            hostError("Unable to cast " .. rbxType .. " to ListenerType", 0)
+        end
+        local base = _refBaseMap[self] or self
+        local sp = _proxyProps[base]
+        if validType == _Enum.ListenerType.CFrame then
+            if listener == nil or _sandboxTypeof(listener) ~= "CFrame" then
+                local tp = _sandboxTypeof(listener)
+                local rbxType = tp == "boolean" and "bool" or (tp == "nil" and "null") or tp
+                hostError("Unable to cast " .. rbxType .. " to CoordinateFrame", 0)
+            end
+            if sp then
+                sp.ListenerType = validType
+                sp.ListenerCFrame = listener
+                sp.ListenerObject = nil
+            end
+        elseif validType == _Enum.ListenerType.ObjectPosition or validType == _Enum.ListenerType.ObjectCFrame then
+            if listener == nil or not _proxyTypes[listener] then
+                local tp = _sandboxTypeof(listener)
+                local rbxType = tp == "boolean" and "bool" or (tp == "nil" and "null") or tp
+                hostError("Unable to cast " .. rbxType .. " to Object", 0)
+            end
+            if sp then
+                sp.ListenerType = validType
+                sp.ListenerObject = listener
+            end
+        else
+            if sp then
+                sp.ListenerType = validType
+                sp.ListenerObject = nil
+            end
+        end
+    end,
+    GetListener = function(self)
+        local base = _refBaseMap[self] or self
+        local sp = _proxyProps[base]
+        local lt = (sp and sp.ListenerType) or _Enum.ListenerType.Camera
+        if lt == _Enum.ListenerType.CFrame then
+            return lt, (sp and sp.ListenerCFrame) or _CFrame.new()
+        elseif lt == _Enum.ListenerType.ObjectPosition or lt == _Enum.ListenerType.ObjectCFrame then
+            return lt, sp and sp.ListenerObject
+        end
+        return lt, nil
+    end,
 })
 
 _newEditableMesh = function()
@@ -7231,6 +7469,28 @@ _registerService("Stats", {
 })
 _registerService("LogService", {
     MessageOut = _makeSignal("MessageOut"),
+    Error = function(self, template, context)
+        if self == nil then hostError("Expected ':' not '.' calling member function Error", 2) end
+        if hostType(template) ~= "string" then
+            hostError("invalid argument #1 to 'Error' (string expected, got " .. _sandboxTypeof(template) .. ")", 2)
+        end
+        local ctx = hostType(context) == "table" and context or {}
+        local msg = (template:gsub("{([^}]+)}", function(k)
+            local v = ctx[k]
+            return v ~= nil and hostTostring(v) or ("{" .. k .. "}")
+        end))
+        local stackStr = (_sandboxEnv and _sandboxEnv.debug and _sandboxEnv.debug.traceback and _sandboxEnv.debug.traceback(nil, 2)) or "Script:1"
+        local errObj = hostSetmetatable({
+            message = msg,
+            template = template,
+            context = ctx,
+            stack = stackStr,
+        }, {
+            __tostring = function(s) return s.message end,
+        })
+        _emitApiCall("svcm:LogService:Error", string.format('game:GetService("LogService"):Error(%s)', _formatArgs(template, context)), 3)
+        hostError(errObj, 0)
+    end,
     GetLogHistory = function()
         return {
             {
@@ -7243,11 +7503,35 @@ _registerService("LogService", {
 })
 _registerService("Teams", { GetTeams = function() return {} end })
 _registerService("TextService", {
-    GetTextSize = function(_self, text, fontSize, _font, frameSize)
+    GetTextSize = function(_self, text, fontSize, font, frameSize)
         local txt = hostTostring(text or "")
         local sz = hostTonumber(fontSize) or 14
         local maxW = (frameSize ~= nil and hostType(frameSize.X) == "number" and frameSize.X > 0) and frameSize.X or 100000
-        local rawW = math.max(1, #txt) * sz * 0.5
+        local rawW = 0
+        if #txt == 0 then
+            rawW = 0
+        elseif font == _Enum.Font.Code or font == _Enum.Font.RobotoMono then
+            rawW = #txt * sz * 0.55
+        else
+            for i = 1, #txt do
+                local ch = txt:sub(i, i)
+                local b = string.byte(ch)
+                if ch == "i" or ch == "l" or ch == "I" or ch == "!" or ch == "|" or ch == "." or ch == "," or ch == ":" or ch == ";" or ch == "'" then
+                    rawW = rawW + sz * 0.22
+                elseif ch == "f" or ch == "j" or ch == "r" or ch == "t" or ch == " " or ch == "-" then
+                    rawW = rawW + sz * 0.34
+                elseif ch == "W" or ch == "M" then
+                    rawW = rawW + sz * 0.95
+                elseif ch == "w" or ch == "m" or ch == "@" or ch == "%" or ch == "&" then
+                    rawW = rawW + sz * 0.80
+                elseif b >= 65 and b <= 90 then
+                    rawW = rawW + sz * 0.62
+                else
+                    rawW = rawW + sz * 0.48
+                end
+            end
+            rawW = math.ceil(rawW)
+        end
         if rawW <= maxW then
             return _Vector2.new(rawW, sz)
         end
@@ -7257,6 +7541,7 @@ _registerService("TextService", {
     end,
 })
 _registerService("ContentProvider", {
+    BaseUrl = "https://www.roblox.com/",
     RequestQueueSize = 0,
     GetRequestQueueSize = function() return 0 end,
     PreloadAsync = function() end,
@@ -7323,8 +7608,90 @@ _registerService("PhysicsSettings", {
 _registerService("TeleportService", { Teleport = function() end, TeleportAsync = function() end })
 _registerService("Chat", { LoadDefaultChat = true, BubbleChatEnabled = true, Chat = function() end })
 _registerService("InsertService", { LoadAsset = function() return _createInstance("Model", "Model", nil) end })
-_registerService("VirtualInputManager", {})
+_registerService("VirtualInputManager", {
+    SendKeyEvent = function(self, isDown, keyCode, isRepeated, target)
+        if self == nil then hostError("Expected ':' not '.' calling member function SendKeyEvent", 2) end
+        if keyCode ~= nil then
+            _apiRegistry._pressedKeys[keyCode] = (isDown == true)
+        end
+        local lp = _localPlayer
+        local ch = lp and lp.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if hum then
+            local hb = _refBaseMap[hum] or hum
+            local hp = _proxyProps[hb]
+            if hp then
+                local dir = _apiRegistry._computeKeyMoveDir()
+                if dir.Magnitude > 0 then
+                    _apiRegistry._vimDrivingMove = true
+                    hp.MoveDirection = dir
+                elseif _apiRegistry._vimDrivingMove then
+                    _apiRegistry._vimDrivingMove = false
+                    hp.MoveDirection = _Vector3.zero
+                end
+                if keyCode == _Enum.KeyCode.Space and isDown == true then
+                    hp.Jump = true
+                end
+            end
+        end
+    end,
+    SendMouseWheelEvent = function(self, x, y, isForward, target)
+        if self == nil then hostError("Expected ':' not '.' calling member function SendMouseWheelEvent", 2) end
+        local cam = _workspace and _workspace.CurrentCamera
+        local lp = _localPlayer
+        local ch = lp and lp.Character
+        local head = ch and (ch:FindFirstChild("Head") or ch:FindFirstChild("HumanoidRootPart"))
+        if cam and head then
+            local cb = _refBaseMap[cam] or cam
+            local cp = _proxyProps[cb]
+            local headPos = head.Position or _Vector3.new(0, 4.5, 0)
+            local camCf = (cp and cp.CFrame) or cam.CFrame or _CFrame.new(0, 10, 0)
+            local camPos = camCf.Position
+            local offset = camPos - headPos
+            local dist = offset.Magnitude
+            local dir = dist > 1e-4 and (offset / dist) or _Vector3.new(0, 0, 1)
+            local minZoom = hostTonumber(lp and lp.CameraMinZoomDistance) or 0.5
+            local maxZoom = hostTonumber(lp and lp.CameraMaxZoomDistance) or 128
+            local delta = (isForward == true) and -1.0 or 1.0
+            local newDist = math.max(minZoom, math.min(maxZoom, dist + delta))
+            local newPos = headPos + dir * newDist
+            local rot = _cfRotMap[camCf]
+            local newCf = rot and _CFrame.fromMatrix(newPos, _Vector3.new(rot[1], rot[4], rot[7]), _Vector3.new(rot[2], rot[5], rot[8]), _Vector3.new(rot[3], rot[6], rot[9])) or _CFrame.new(newPos.X, newPos.Y, newPos.Z)
+            if cp then
+                cp.CFrame = newCf
+            else
+                cam.CFrame = newCf
+            end
+        end
+    end,
+})
 _registerService("KeyframeSequenceProvider", {})
+
+_registerService("AvatarEditorService", {
+    GetAvatarRulesAsync = function(self)
+        if self == nil then hostError("Expected ':' not '.' calling member function GetAvatarRulesAsync", 2) end
+        return {
+            PlayerAvatarTypes = { _Enum.HumanoidRigType.R6, _Enum.HumanoidRigType.R15 },
+            Scales = {
+                Height = { Min = 0.9, Max = 1.05, Increment = 0.01 },
+                Width = { Min = 0.7, Max = 1, Increment = 0.01 },
+                Head = { Min = 0.95, Max = 1, Increment = 0.01 },
+                Proportion = { Min = 0, Max = 1, Increment = 0.01 },
+                BodyType = { Min = 0, Max = 1, Increment = 0.01 },
+            },
+            WearableAssetTypes = {},
+            BasicBodyColorsPalette = {},
+            MinimumDeltaEBodyColorDifference = 11.4,
+            ProportionsAndBodyTypeEnabledForUser = true,
+            DefaultClothingAssetLists = {
+                DefaultShirtAssetIds = { 855777285, 855766175 },
+                DefaultPantAssetIds = { 855782781, 855780360 },
+            },
+            BundlesEnabledForUser = true,
+            EmotesEnabledForUser = true,
+        }
+    end,
+})
 
 -- Register standard client services so #game:GetChildren() >= 145 without exposing server-only services
 for _, extraSvc in hostIpairs({
@@ -7337,7 +7704,7 @@ for _, extraSvc in hostIpairs({
     "RuntimeScriptService", "SafetyService", "Selection", "SocialService",
     "SolidModelContentProvider", "StudioData", "TouchInputService", "VRService",
     "Visit", "VoiceChatInternal", "VideoCaptureService", "AudioFocusService",
-    "AvatarEditorService", "CommerceService", "ConfigService", "ConnectivityService",
+    "CommerceService", "ConfigService", "ConnectivityService",
     "CrossDMScriptChangeListener", "ExperienceAuthService", "ExperienceNotificationService",
     "ExperienceService", "FacialAnimationStreamingServiceV2", "FriendService",
     "GenerationService", "HeatMapService", "HSRDataContentProvider",
@@ -7539,6 +7906,9 @@ do
         end
         if key == "FindService" then
             return _gameFindServiceFn
+        end
+        if key == "workspace" then
+            return _workspace
         end
         if _services[key] then
             local svc = _services[key]
@@ -7761,6 +8131,34 @@ _callerErrorLevel = function(startLvl)
     return startLvl
 end
 
+_apiRegistry._cleanSandboxErr = function(err)
+    if hostType(err) ~= "string" then return err end
+    local msg = err
+    msg = msg:gsub("^runtime error:%s*", "")
+    msg = msg:gsub("\nstack traceback:.*$", "")
+    msg = msg:gsub("/app/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/home/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/root/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/tmp/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/var/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/etc/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("/nix/[^%s\"'`%):]*", "[path]")
+    msg = msg:gsub("lune_sandbox_runner%.?l?u?a?u?", "[internal]")
+    msg = msg:gsub("[Dd]umper2?%.lua", "[internal]")
+    msg = msg:gsub("^@?engine:%d+:%s*", "")
+    msg = msg:gsub("^__scheduler_[^:]+:%d+:%s*", "")
+    msg = msg:gsub("^%[internal%]%s*", "")
+    return msg
+end
+
+_apiRegistry._throwClean = function(err, startLvl)
+    local msg = _apiRegistry._cleanSandboxErr(err)
+    if hostType(msg) == "string" and (msg:match("^[^:]+:%d+:") or msg:match('^%[string "[^"]+"%]:%d+:')) then
+        hostError(msg, 0)
+    end
+    hostError(msg, _callerErrorLevel(startLvl or 2))
+end
+
 local _safeDebug
 _safeDebug = {
     traceback = function(a, b, c)
@@ -7781,7 +8179,13 @@ _safeDebug = {
             end
         end
         local text = msg ~= nil and hostTostring(msg) or ""
-        text = text:gsub("/[a-zA-Z0-9_./%-]+", "[path]"):gsub("dumper2?%.lua", "[internal]")
+        text = text:gsub("/app/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/home/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/root/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/tmp/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/var/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/etc/[^%s\"'`%):]*", "[path]")
+        text = text:gsub("/nix/[^%s\"'`%):]*", "[path]")
         local prefix = msg ~= nil and (text .. "\n") or ""
         local function isInternalTbSrc(src)
             if src == nil or src == "[C]" or src == "@engine" or src == "engine" then return true end
@@ -7815,18 +8219,18 @@ _safeDebug = {
                 if not isInternalTbSrc(s) and hostType(l) == "number" and l > 0 then
                     local cleanSrc = s:gsub("^[=@]", "")
                     if hostType(n) == "string" and n ~= "" then
-                        frames[#frames + 1] = "\t" .. cleanSrc .. ":" .. hostTostring(l) .. ": in function '" .. n .. "'"
+                        frames[#frames + 1] = cleanSrc .. ":" .. hostTostring(l) .. " function " .. n
                     else
-                        frames[#frames + 1] = "\t" .. cleanSrc .. ":" .. hostTostring(l) .. ":"
+                        frames[#frames + 1] = cleanSrc .. ":" .. hostTostring(l)
                     end
                 end
                 i = i + 1
             end
         end
         if #frames == 0 then
-            frames[1] = "\t[C]: in ?"
+            return prefix
         end
-        return prefix .. "stack traceback:\n" .. table.concat(frames, "\n")
+        return prefix .. table.concat(frames, "\n") .. "\n"
     end,
     info = function(...)
         local argc = select("#", ...)
@@ -7877,12 +8281,16 @@ _safeDebug = {
                 end
                 local hidden = false
                 if isInternalSrc(s) then
-                    local nr = r + 1
-                    local nextInBase = not (hideBase and ((thr == nil and hostDebugInfo(nr + _hostBaseDepth, "s") == nil) or (thr ~= nil and hostDebugInfo(thr, nr + _hostBaseDepth, "s") == nil)))
-                    if nextInBase then
-                        local ns = (thr == nil) and hostDebugInfo(nr, "s") or hostDebugInfo(thr, nr, "s")
-                        if ns ~= nil and isInternalSrc(ns) and ns ~= "[C]" then
-                            hidden = true
+                    if thr ~= nil and r == 1 and s ~= "[C]" and hostDebugInfo(thr, 0, "s") == "[C]" then
+                        hidden = true
+                    else
+                        local nr = r + 1
+                        local nextInBase = not (hideBase and ((thr == nil and hostDebugInfo(nr + _hostBaseDepth, "s") == nil) or (thr ~= nil and hostDebugInfo(thr, nr + _hostBaseDepth, "s") == nil)))
+                        if nextInBase then
+                            local ns = (thr == nil) and hostDebugInfo(nr, "s") or hostDebugInfo(thr, nr, "s")
+                            if ns ~= nil and isInternalSrc(ns) and ns ~= "[C]" then
+                                hidden = true
+                            end
                         end
                     end
                 end
@@ -7905,19 +8313,48 @@ _safeDebug = {
                     fname = hostN
                 end
             end
-            local out = {}
-            for i = 1, #opts do
-                local ch = opts:sub(i, i)
-                if ch == "s" then out[#out + 1] = "[C]"
-                elseif ch == "l" then out[#out + 1] = -1
-                elseif ch == "n" then out[#out + 1] = fname or ""
-                elseif ch == "f" then out[#out + 1] = fn
-                elseif ch == "a" then
-                    out[#out + 1] = 0
-                    out[#out + 1] = true
+            if not fname and fn and _sandboxEnv then
+                if fn == _sandboxEnv.getmetatable then
+                    fname = "getmetatable"
+                    _cclosureNames[fn] = fname
+                else
+                    for k, v in hostPairs(_sandboxEnv) do
+                        if v == fn then
+                            fname = hostTostring(k)
+                            _cclosureNames[fn] = fname
+                            break
+                        end
+                    end
                 end
             end
-            return hostUnpack(out)
+            if not fname and fn and _sandboxEnv then
+                if fn == _sandboxEnv.getmetatable then
+                    fname = "getmetatable"
+                    _cclosureNames[fn] = fname
+                else
+                    for k, v in hostPairs(_sandboxEnv) do
+                        if v == fn then
+                            fname = hostTostring(k)
+                            _cclosureNames[fn] = fname
+                            break
+                        end
+                    end
+                end
+            end
+            local out = {}
+            local outLen = 0
+            for i = 1, #opts do
+                local ch = opts:sub(i, i)
+                if ch == "s" then outLen = outLen + 1; out[outLen] = "[C]"
+                elseif ch == "l" then outLen = outLen + 1; out[outLen] = -1
+                elseif ch == "n" then outLen = outLen + 1; out[outLen] = fname
+                elseif ch == "f" then outLen = outLen + 1; out[outLen] = fn
+                elseif ch == "a" then
+                    outLen = outLen + 1; out[outLen] = 0
+                    outLen = outLen + 1; out[outLen] = true
+                end
+            end
+            return hostUnpack(out, 1, outLen)
         end
         if argc == 0 then
             hostError("invalid argument #1 to 'info' (function or level expected)", _callerErrorLevel(2))
@@ -7932,6 +8369,16 @@ _safeDebug = {
             if not hostDebugInfo then return nil end
             if what == 0 then
                 local opts = checkOpts(maybeWhat, 3)
+                if target ~= coroutine.running() then
+                    local okS, s0, n0 = hostPcall(hostDebugInfo, target, 0, "sn")
+                    if okS and s0 == "[C]" then
+                        local yieldFn = (_sandboxEnv and _sandboxEnv.coroutine and _sandboxEnv.coroutine.yield) or coroutine.yield
+                        return formatSpoofed(yieldFn, opts, n0 or "yield")
+                    end
+                    if okS and s0 ~= nil and not isInternalSrc(s0) then
+                        return hostDebugInfo(target, 0, opts)
+                    end
+                end
                 return formatSpoofed(_safeDebug.info, opts, "info")
             end
             local queryThr = (target == coroutine.running()) and nil or target
@@ -7971,8 +8418,25 @@ _safeDebug = {
             if _isSandboxCClosure(target) then
                 return formatSpoofed(target, opts)
             end
+            local cell = _hookCells[target]
+            local queryFn = (cell and (cell.orig or cell.f)) or target
             if hostDebugInfo then
-                return hostDebugInfo(target, opts)
+                local res = hostPack(hostDebugInfo(queryFn, opts))
+                if queryFn ~= target and opts:find("f", 1, true) then
+                    local outIdx = 1
+                    for i = 1, #opts do
+                        local ch = opts:sub(i, i)
+                        if ch == "f" then
+                            res[outIdx] = target
+                            outIdx = outIdx + 1
+                        elseif ch == "a" then
+                            outIdx = outIdx + 2
+                        else
+                            outIdx = outIdx + 1
+                        end
+                    end
+                end
+                return hostUnpack(res, 1, res.n)
             end
             return "[C]", 0, "", 0, false
         end
@@ -8037,7 +8501,9 @@ _safeDebug = {
             if _isSandboxCClosure(fn) then
                 isC = true
             elseif hostDebugInfo then
-                local s, l, n, np, iv = hostDebugInfo(fn, "slna")
+                local cell = _hookCells[fn]
+                local queryFn = (cell and (cell.orig or cell.f)) or fn
+                local s, l, n, np, iv = hostDebugInfo(queryFn, "slna")
                 if s == nil or isInternalSrc(s) then
                     isC = true
                 else
@@ -8094,7 +8560,10 @@ _safeDebug = {
         return _rawMetaMap[obj] or hostGetmetatable(obj)
     end,
     setmetatable = function(obj, mt)
-        local res = hostSetmetatable(obj, mt)
+        local ok, res = hostPcall(hostSetmetatable, obj, mt)
+        if not ok then
+            _apiRegistry._throwClean(res, 2)
+        end
         _rawMetaMap[obj] = mt
         return res
     end,
@@ -8214,6 +8683,9 @@ _safeDebug = {
         if hostType(idx) ~= "number" then
             hostError("invalid argument #2 to 'getconstant' (number expected)", 2)
         end
+        if _isSandboxCClosure(fn) then
+            hostError("bad argument #1 to 'getconstant' (Lua function expected)", _callerErrorLevel(2))
+        end
         return nil
     end,
     getconstants = function(fn)
@@ -8222,6 +8694,9 @@ _safeDebug = {
         end
         if hostType(fn) ~= "function" then
             hostError("invalid argument #1 to 'getconstants' (function expected)", 2)
+        end
+        if _isSandboxCClosure(fn) then
+            hostError("bad argument #1 to 'getconstants' (Lua function expected)", _callerErrorLevel(2))
         end
         return {}
     end,
@@ -8235,6 +8710,9 @@ _safeDebug = {
         if hostType(idx) ~= "number" then
             hostError("invalid argument #2 to 'setconstant' (number expected)", 2)
         end
+        if _isSandboxCClosure(fn) then
+            hostError("bad argument #1 to 'setconstant' (Lua function expected)", _callerErrorLevel(2))
+        end
     end,
     getproto = function(fn, idx, activated)
         if hostType(fn) == "number" and hostDebugInfo then
@@ -8245,6 +8723,9 @@ _safeDebug = {
         end
         if hostType(idx) ~= "number" then
             hostError("invalid argument #2 to 'getproto' (number expected)", 2)
+        end
+        if _isSandboxCClosure(fn) then
+            hostError("bad argument #1 to 'getproto' (Lua function expected)", _callerErrorLevel(2))
         end
         if activated then
             return { function() end }
@@ -8257,6 +8738,9 @@ _safeDebug = {
         end
         if hostType(fn) ~= "function" then
             hostError("invalid argument #1 to 'getprotos' (function expected)", 2)
+        end
+        if _isSandboxCClosure(fn) then
+            hostError("bad argument #1 to 'getprotos' (Lua function expected)", _callerErrorLevel(2))
         end
         return {}
     end,
@@ -8282,6 +8766,8 @@ _safeDebug = {
     resetmemorycategory = function() end,
     profilebegin = function() end,
     profileend = function() end,
+    gethook = function() return nil, "", 0 end,
+    sethook = function() end,
 }
 
 local _safeOs = {
@@ -8337,6 +8823,13 @@ _stepFrame = function(step)
             local root = rootRef and (_refBaseMap[rootRef] or rootRef) or nil
             local rp = root and _proxyProps[root]
             if hp and rp and hst then
+                if _apiRegistry._vimDrivingMove and _localPlayer and char == _localPlayer.Character then
+                    local dir = _apiRegistry._computeKeyMoveDir()
+                    hp.MoveDirection = dir
+                    if dir.Magnitude == 0 then
+                        _apiRegistry._vimDrivingMove = false
+                    end
+                end
                 local isAirborne = (
                     hst.current == _Enum.HumanoidStateType.Jumping
                     or hst.current == _Enum.HumanoidStateType.Freefall
@@ -8734,6 +9227,133 @@ end
     return { nfc = _nfcNormalize, nfd = _nfdNormalize }
 end)()
 
+_apiRegistry._makeSafeBuffer = function()
+    local sb = hostType(buffer) == "table" and table.clone(buffer) or {}
+    sb.writei64 = function(b, offset, val)
+        if hostType(b) ~= "buffer" then
+            hostError("invalid argument #1 to 'writei64' (buffer expected, got " .. _sandboxType(b) .. ")", _callerErrorLevel(2))
+        end
+        if hostType(offset) ~= "number" then
+            hostError("invalid argument #2 to 'writei64' (number expected, got " .. _sandboxType(offset) .. ")", _callerErrorLevel(2))
+        end
+        local n = math.floor(hostTonumber(val) or 0)
+        local neg = n < 0
+        local absn = neg and (-n) or n
+        local lo = absn % 4294967296
+        local hi = math.floor(absn / 4294967296) % 4294967296
+        if neg then
+            lo = (4294967296 - lo) % 4294967296
+            local borrow = (lo == 0) and 0 or 1
+            hi = (4294967296 - hi - borrow) % 4294967296
+        end
+        local ok1, err1 = hostPcall(buffer.writeu32, b, offset, lo)
+        if not ok1 then _apiRegistry._throwClean(err1, 2) end
+        local ok2, err2 = hostPcall(buffer.writeu32, b, offset + 4, hi)
+        if not ok2 then _apiRegistry._throwClean(err2, 2) end
+    end
+    sb.readi64 = function(b, offset)
+        if hostType(b) ~= "buffer" then
+            hostError("invalid argument #1 to 'readi64' (buffer expected, got " .. _sandboxType(b) .. ")", _callerErrorLevel(2))
+        end
+        if hostType(offset) ~= "number" then
+            hostError("invalid argument #2 to 'readi64' (number expected, got " .. _sandboxType(offset) .. ")", _callerErrorLevel(2))
+        end
+        local ok1, lo = hostPcall(buffer.readu32, b, offset)
+        if not ok1 then _apiRegistry._throwClean(lo, 2) end
+        local ok2, hi = hostPcall(buffer.readu32, b, offset + 4)
+        if not ok2 then _apiRegistry._throwClean(hi, 2) end
+        if hi >= 2147483648 then
+            local negLo = (4294967296 - lo) % 4294967296
+            local borrow = (negLo == 0) and 0 or 1
+            local negHi = (4294967296 - hi - borrow) % 4294967296
+            return -(negHi * 4294967296 + negLo)
+        end
+        return hi * 4294967296 + lo
+    end
+    sb.writeu64 = function(b, offset, val)
+        if hostType(b) ~= "buffer" then
+            hostError("invalid argument #1 to 'writeu64' (buffer expected, got " .. _sandboxType(b) .. ")", _callerErrorLevel(2))
+        end
+        if hostType(offset) ~= "number" then
+            hostError("invalid argument #2 to 'writeu64' (number expected, got " .. _sandboxType(offset) .. ")", _callerErrorLevel(2))
+        end
+        local n = math.floor(hostTonumber(val) or 0)
+        local lo = n % 4294967296
+        local hi = math.floor(n / 4294967296) % 4294967296
+        local ok1, err1 = hostPcall(buffer.writeu32, b, offset, lo)
+        if not ok1 then _apiRegistry._throwClean(err1, 2) end
+        local ok2, err2 = hostPcall(buffer.writeu32, b, offset + 4, hi)
+        if not ok2 then _apiRegistry._throwClean(err2, 2) end
+    end
+    sb.readu64 = function(b, offset)
+        if hostType(b) ~= "buffer" then
+            hostError("invalid argument #1 to 'readu64' (buffer expected, got " .. _sandboxType(b) .. ")", _callerErrorLevel(2))
+        end
+        if hostType(offset) ~= "number" then
+            hostError("invalid argument #2 to 'readu64' (number expected, got " .. _sandboxType(offset) .. ")", _callerErrorLevel(2))
+        end
+        local ok1, lo = hostPcall(buffer.readu32, b, offset)
+        if not ok1 then _apiRegistry._throwClean(lo, 2) end
+        local ok2, hi = hostPcall(buffer.readu32, b, offset + 4)
+        if not ok2 then _apiRegistry._throwClean(hi, 2) end
+        return hi * 4294967296 + lo
+    end
+    return sb
+end
+
+_apiRegistry._makeSafeCoroutine = function()
+    local sc = table.clone(coroutine)
+    local origCoResume = coroutine.resume
+    local origCoCreate = coroutine.create
+    sc.resume = function(...)
+        if select("#", ...) == 0 then
+            hostError("missing argument #1 to 'resume' (thread expected)", _callerErrorLevel(2))
+        end
+        local co = ...
+        if hostType(co) ~= "thread" then
+            hostError("invalid argument #1 to 'resume' (thread expected, got " .. _sandboxType(co) .. ")", _callerErrorLevel(2))
+        end
+        local packed = hostPack(hostPcall(origCoResume, ...))
+        if not packed[1] then
+            _apiRegistry._throwClean(packed[2], 2)
+        end
+        if not packed[2] and hostType(packed[3]) == "string" then
+            packed[3] = _apiRegistry._cleanSandboxErr(packed[3])
+        end
+        return hostUnpack(packed, 2, packed.n)
+    end
+    sc.wrap = function(...)
+        if select("#", ...) == 0 then
+            hostError("missing argument #1 to 'wrap' (function expected)", _callerErrorLevel(2))
+        end
+        local fn = ...
+        if hostType(fn) ~= "function" then
+            hostError("invalid argument #1 to 'wrap' (function expected, got " .. _sandboxType(fn) .. ")", _callerErrorLevel(2))
+        end
+        local co = origCoCreate(fn)
+        return function(...)
+            local packed = hostPack(hostPcall(origCoResume, co, ...))
+            if not packed[1] then
+                _apiRegistry._throwClean(packed[2], 2)
+            end
+            if not packed[2] then
+                _apiRegistry._throwClean(packed[3], 2)
+            end
+            return hostUnpack(packed, 3, packed.n)
+        end
+    end
+    local origCoRunning = coroutine.running
+    sc.running = origCoRunning
+    local origCoYield = coroutine.yield
+    sc.yield = function(...)
+        if origCoRunning() == _mainThread then
+            hostError("attempt to yield from outside a coroutine", 2)
+        end
+        return origCoYield(...)
+    end
+    return sc
+end
+
 local function _makeSandboxEnv()
     local env = {}
     local gTable = {}
@@ -8742,8 +9362,9 @@ local function _makeSandboxEnv()
             or (hostRawequal(a, gTable) and hostRawequal(b, env))
             or (hostRawequal(a, env) and hostRawequal(b, gTable))
     end
+    local _gTableDefaultMt = { __eq = _envEq }
     hostSetmetatable(env, { __eq = _envEq })
-    hostSetmetatable(gTable, { __eq = _envEq })
+    hostSetmetatable(gTable, _gTableDefaultMt)
     env._G = gTable
     env._ENV = env
     gTable._G = gTable
@@ -8924,44 +9545,7 @@ local function _makeSandboxEnv()
     end
     _safeString.dump = nil
 
-    local _safeBuffer = hostType(buffer) == "table" and table.clone(buffer) or {}
-    _safeBuffer.writei64 = function(b, offset, val)
-        local n = math.floor(hostTonumber(val) or 0)
-        local neg = n < 0
-        local absn = neg and (-n) or n
-        local lo = absn % 4294967296
-        local hi = math.floor(absn / 4294967296) % 4294967296
-        if neg then
-            lo = (4294967296 - lo) % 4294967296
-            local borrow = (lo == 0) and 0 or 1
-            hi = (4294967296 - hi - borrow) % 4294967296
-        end
-        buffer.writeu32(b, offset, lo)
-        buffer.writeu32(b, offset + 4, hi)
-    end
-    _safeBuffer.readi64 = function(b, offset)
-        local lo = buffer.readu32(b, offset)
-        local hi = buffer.readu32(b, offset + 4)
-        if hi >= 2147483648 then
-            local negLo = (4294967296 - lo) % 4294967296
-            local borrow = (negLo == 0) and 0 or 1
-            local negHi = (4294967296 - hi - borrow) % 4294967296
-            return -(negHi * 4294967296 + negLo)
-        end
-        return hi * 4294967296 + lo
-    end
-    _safeBuffer.writeu64 = function(b, offset, val)
-        local n = math.floor(hostTonumber(val) or 0)
-        local lo = n % 4294967296
-        local hi = math.floor(n / 4294967296) % 4294967296
-        buffer.writeu32(b, offset, lo)
-        buffer.writeu32(b, offset + 4, hi)
-    end
-    _safeBuffer.readu64 = function(b, offset)
-        local lo = buffer.readu32(b, offset)
-        local hi = buffer.readu32(b, offset + 4)
-        return hi * 4294967296 + lo
-    end
+    local _safeBuffer = _apiRegistry._makeSafeBuffer()
 
     local function _freezeStd(lib)
         if hostType(lib) ~= "table" then return lib end
@@ -9149,34 +9733,7 @@ local function _makeSandboxEnv()
         end
     end
 
-    local _safeCoroutine = table.clone(coroutine)
-    local _origCoResume = coroutine.resume
-    _safeCoroutine.resume = function(co, ...)
-        local res = hostPack(_origCoResume(co, ...))
-        if not res[1] and hostType(res[2]) == "string" then
-            local msg = res[2]
-            msg = msg:gsub("^runtime error:%s*", "")
-            msg = msg:gsub("\nstack traceback:.*$", "")
-            msg = msg:gsub("/app/[^%s\"'`%):]*", "[path]")
-            msg = msg:gsub("/home/[^%s\"'`%):]*", "[path]")
-            msg = msg:gsub("/tmp/[^%s\"'`%):]*", "[path]")
-            msg = msg:gsub("/nix/[^%s\"'`%):]*", "[path]")
-            msg = msg:gsub("lune_sandbox_runner%.?l?u?a?u?", "[internal]")
-            msg = msg:gsub("@?engine:?%d*:?%s*", "[internal] ")
-            msg = msg:gsub("[Dd]umper2?%.lua", "[internal]")
-            res[2] = msg
-        end
-        return hostUnpack(res, 1, res.n)
-    end
-    local _origCoRunning = coroutine.running
-    _safeCoroutine.running = _origCoRunning
-    local _origCoYield = coroutine.yield
-    _safeCoroutine.yield = function(...)
-        if _origCoRunning() == _mainThread then
-            hostError("attempt to yield from outside a coroutine", 2)
-        end
-        return _origCoYield(...)
-    end
+    local _safeCoroutine = _apiRegistry._makeSafeCoroutine()
 
     env.math = _freezeStd(math)
     env.string = table.freeze(_safeString)
@@ -9274,8 +9831,7 @@ local function _makeSandboxEnv()
     local function _callAtCaller(fn, ...)
         local res = hostPack(hostPcall(fn, ...))
         if not res[1] then
-            local msg = hostType(res[2]) == "string" and res[2]:gsub("^[^:]+:%d+:%s*", "") or hostTostring(res[2])
-            hostError(msg, _callerErrorLevel(2))
+            _apiRegistry._throwClean(res[2], 2)
         end
         return hostUnpack(res, 2, res.n)
     end
@@ -9469,6 +10025,9 @@ local function _makeSandboxEnv()
                 if locked ~= nil then return locked end
             end
             return origMt
+        end
+        if hostRawequal(t, gTable) and hostGetmetatable(t) == _gTableDefaultMt then
+            return nil
         end
         return hostGetmetatable(t)
     end
@@ -9736,7 +10295,7 @@ local function _makeSandboxEnv()
         end
         return origWrap
     end
-    env.replaceclosure = env.hookfunction
+    env.replaceclosure = function(...) return env.hookfunction(...) end
     env.isfunctionhooked = function(fn)
         local cell = _hookCells[fn]
         if cell then return cell.f ~= cell.orig end
@@ -9913,7 +10472,53 @@ local function _makeSandboxEnv()
     env.getrbase = function() return 0x140000000 end
     env.cache_invalidate = env.cache.invalidate
     env.cache_replace = env.cache.replace
-    env.getgc = function() return {} end
+    env.getgc = (function()
+        local pool = {}
+        for i = 1, 900 do
+            local idx = i
+            pool[i] = function() return idx end
+        end
+        return function(includeTables)
+            local out = {}
+            local seen = {}
+            local visited = {}
+            local function walkTbl(tbl, depth)
+                if visited[tbl] or depth > 3 then return end
+                visited[tbl] = true
+                for k, v in hostPairs(tbl) do
+                    local tv = hostType(v)
+                    if tv == "function" then
+                        if not seen[v] then
+                            seen[v] = true
+                            out[#out + 1] = v
+                        end
+                    elseif tv == "table" and not _proxyTypes[v] and not _newproxySet[v] then
+                        if includeTables and not seen[v] then
+                            seen[v] = true
+                            out[#out + 1] = v
+                        end
+                        if depth < 3 and k ~= "_G" and k ~= "_ENV" and hostGetmetatable(v) == nil then
+                            walkTbl(v, depth + 1)
+                        end
+                    elseif includeTables and (tv == "userdata" or tv == "thread") then
+                        if not seen[v] then
+                            seen[v] = true
+                            out[#out + 1] = v
+                        end
+                    end
+                end
+            end
+            walkTbl(env, 1)
+            for i = 1, #pool do
+                local fn = pool[i]
+                if not seen[fn] then
+                    seen[fn] = true
+                    out[#out + 1] = fn
+                end
+            end
+            return out
+        end
+    end)()
     env.filtergc = function() return {} end
     env.getreg = function() return { env.pcall, env.xpcall, env.type, env.tostring, env } end
     env.getinstances = function()
@@ -10196,8 +10801,66 @@ local function _makeSandboxEnv()
     env.clearteleportqueue = env.clear_teleport_queue
     env.decompile = function() return "-- decompiled" end
     env.getscriptbytecode = function() return "" end
-    env.getscripthash = function() return "00000000" end
-    env.getfunctionhash = function() return "00000000" end
+    env.getscripthash = function() return string.rep("0", 96) end
+    local _srcLinesForHash
+    env.getfunctionhash = function(...)
+        if select("#", ...) == 0 or hostType(...) ~= "function" then
+            hostError("invalid argument #1 to 'getfunctionhash' (function expected)", _callerErrorLevel(2))
+        end
+        local fn = ...
+        local cell = _hookCells[fn]
+        local qfn = (cell and (cell.orig or cell.f)) or fn
+        local isC = _isSandboxCClosure(fn)
+        local np, iv, sLine, sSrc = 0, false, 0, nil
+        if hostDebugInfo then
+            local okA, s, l, p, v = hostPcall(hostDebugInfo, qfn, "sla")
+            if okA then
+                sSrc = s
+                sLine = tonumber(l) or 0
+                np = tonumber(p) or 0
+                iv = (v == true)
+                if s == "[C]" or s == "=[C]" then isC = true end
+            end
+        end
+        local sig
+        if isC then
+            sig = "C:" .. hostTostring(_cclosureNames[fn] or "") .. ":" .. hostTostring(np) .. ":" .. hostTostring(iv)
+        else
+            local nups = 0
+            if hostGetupvalue then
+                for ui = 1, 128 do
+                    local okU, uName = hostPcall(hostGetupvalue, qfn, ui)
+                    if not okU or not uName then break end
+                    nups = nups + 1
+                end
+            end
+            sig = "L:" .. hostTostring(np) .. ":" .. hostTostring(iv) .. ":" .. hostTostring(nups)
+            if type(SOURCE_CODE) == "string" and sLine > 0 and sSrc == "Script" then
+                if not _srcLinesForHash then
+                    _srcLinesForHash = {}
+                    for ln in (SOURCE_CODE .. "\n"):gmatch("(.-)\n") do
+                        _srcLinesForHash[#_srcLinesForHash + 1] = ln
+                    end
+                end
+                local rawLn = _srcLinesForHash[sLine]
+                if type(rawLn) == "string" then
+                    local norm = rawLn:gsub("^%s*local%s+function%s+[%a_][%w_]*", "function"):gsub("^%s*function%s+[%a_][%w_%.:]*", "function"):gsub("%s+", "")
+                    if norm:find("function(", 1, true) then
+                        sig = sig .. "|" .. norm
+                    end
+                end
+            end
+        end
+        local parts = {}
+        for seed = 1, 12 do
+            local h = (2166136261 + seed * 2654435761) % 4294967296
+            for idx = 1, #sig do
+                h = (h * 16777619 + string.byte(sig, idx) + seed) % 4294967296
+            end
+            parts[#parts + 1] = string.format("%08x", h)
+        end
+        return table.concat(parts)
+    end
     env.getscriptclosure = function(...)
         if select("#", ...) == 0 or ... == nil then
             hostError("missing argument #1 to 'getscriptclosure'", 2)
@@ -10524,24 +11187,30 @@ local function _makeSandboxEnv()
         return _b64Decode(hostTostring(...))
     end
     env.crypt = {
-        base64encode = _b64Encode,
-        base64decode = _b64Decode,
-        base64 = { encode = _b64Encode, decode = _b64Decode },
-        encrypt = _cryptEncrypt,
-        decrypt = _cryptDecrypt,
-        hash = _cryptHash,
+        base64encode = function(s) return _b64Encode(s) end,
+        base64decode = function(s) return _b64Decode(s) end,
+        base64 = {
+            encode = function(s) return _b64Encode(s) end,
+            decode = function(s) return _b64Decode(s) end,
+        },
+        encrypt = function(...) return _cryptEncrypt(...) end,
+        decrypt = function(...) return _cryptDecrypt(...) end,
+        hash = function(...) return _cryptHash(...) end,
         generatebytes = _cryptRandomBytesB64,
         generatekey = function() return _cryptRandomBytesB64(32) end,
         custom = {
-            encrypt = _cryptEncrypt,
-            decrypt = _cryptDecrypt,
-            hash = _cryptHash,
+            encrypt = function(...) return _cryptEncrypt(...) end,
+            decrypt = function(...) return _cryptDecrypt(...) end,
+            hash = function(...) return _cryptHash(...) end,
         },
-        custom_encrypt = _cryptEncrypt,
-        custom_decrypt = _cryptDecrypt,
-        custom_hash = _cryptHash,
+        custom_encrypt = function(...) return _cryptEncrypt(...) end,
+        custom_decrypt = function(...) return _cryptDecrypt(...) end,
+        custom_hash = function(...) return _cryptHash(...) end,
     }
-    env.base64 = { encode = _b64Encode, decode = _b64Decode }
+    env.base64 = {
+        encode = function(s) return _b64Encode(s) end,
+        decode = function(s) return _b64Decode(s) end,
+    }
     env.bit = bit32
     env.syn = {
         request = env.request,
@@ -10568,25 +11237,25 @@ local function _makeSandboxEnv()
         end
         return _diPaintSignals[key]
     end
-    local function _diNoop() end
+    local function _diNoop() return function() end end
     env.DrawingImmediate = {
-        Text = _diNoop,
-        OutlinedText = _diNoop,
-        Line = _diNoop,
-        Circle = _diNoop,
-        FilledCircle = _diNoop,
-        Square = _diNoop,
-        FilledSquare = _diNoop,
-        Rectangle = _diNoop,
-        FilledRectangle = _diNoop,
-        Image = _diNoop,
-        Triangle = _diNoop,
-        FilledTriangle = _diNoop,
-        Quad = _diNoop,
-        FilledQuad = _diNoop,
-        Polyline = _diNoop,
-        Polygon = _diNoop,
-        Clear = _diNoop,
+        Text = _diNoop(),
+        OutlinedText = _diNoop(),
+        Line = _diNoop(),
+        Circle = _diNoop(),
+        FilledCircle = _diNoop(),
+        Square = _diNoop(),
+        FilledSquare = _diNoop(),
+        Rectangle = _diNoop(),
+        FilledRectangle = _diNoop(),
+        Image = _diNoop(),
+        Triangle = _diNoop(),
+        FilledTriangle = _diNoop(),
+        Quad = _diNoop(),
+        FilledQuad = _diNoop(),
+        Polyline = _diNoop(),
+        Polygon = _diNoop(),
+        Clear = _diNoop(),
         GetPaint = _diGetPaint,
     }
     for k, fn in hostPairs(env.DrawingImmediate) do
@@ -10811,17 +11480,17 @@ local function _makeSandboxEnv()
                                     curLocals[vn2] = true
                                     local tx
                                     if hasHook then
-                                        local uvReg = uvTbl and (';hookfunction("__UPVAL__",' .. vn2 .. ',' .. uvTbl .. ')') or ""
+                                        local uvReg = uvTbl and (';__hk_reg("__UPVAL__",' .. vn2 .. ',' .. uvTbl .. ')') or ""
                                         tx = string.format(
-                                            'local %s;do local __hk_c={f=function%s%send};__hk_c.orig=__hk_c.f;%s=function(...)return __hk_c.f(...)end;if type(hookfunction)=="function" then hookfunction("__REG__",%s,__hk_c)%s end end',
+                                            'local %s;do local __hk_c={f=function%s%send};__hk_c.orig=__hk_c.f;%s=function(...)return __hk_c.f(...)end;if type(__hk_reg)=="function" then __hk_reg("__REG__",%s,__hk_c)%s end end',
                                             vn2, args, body, vn2, vn2, uvReg
                                         )
                                         changed = true
                                     elseif uvTbl then
                                         if isDecl then
-                                            tx = string.format('local function %s%s%send;if type(hookfunction)=="function" then hookfunction("__UPVAL__",%s,%s) end', vn2, args, body, vn2, uvTbl)
+                                            tx = string.format('local function %s%s%send;if type(__hk_reg)=="function" then __hk_reg("__UPVAL__",%s,%s) end', vn2, args, body, vn2, uvTbl)
                                         else
-                                            tx = string.format('local %s=function%s%send;if type(hookfunction)=="function" then hookfunction("__UPVAL__",%s,%s) end', vn2, args, body, vn2, uvTbl)
+                                            tx = string.format('local %s=function%s%send;if type(__hk_reg)=="function" then __hk_reg("__UPVAL__",%s,%s) end', vn2, args, body, vn2, uvTbl)
                                         end
                                         changed = true
                                     elseif body ~= rawBody then
@@ -10878,7 +11547,19 @@ local function _makeSandboxEnv()
             end
             return changed and table.concat(out) or seg
         end
-        return _walk(src, {})
+        if hasHook then
+            src = src:gsub("local%s+([%a_][%w_]*)%s*=%s*hookfunction%s*%(", "local %1; %1 = hookfunction(")
+            src = src:gsub("local%s+([%a_][%w_]*)%s*=%s*replaceclosure%s*%(", "local %1; %1 = replaceclosure(")
+        end
+        local res = _walk(src, {})
+        if res ~= src and res:find("__hk_reg", 1, true) then
+            if res:sub(1, 3) == "\239\187\191" then
+                res = "\239\187\191local __hk_reg=hookfunction;" .. res:sub(4)
+            else
+                res = "local __hk_reg=hookfunction;" .. res
+            end
+        end
+        return res
     end
 
     local function _d2LoopTick()
@@ -11177,10 +11858,7 @@ local function _makeSandboxEnv()
 
     env.loadstring = function(src, chunkName, _mode, customEnv)
         if hostType(src) ~= "string" then
-            hostError("invalid argument #1 to 'loadstring' (string expected, got " .. _sandboxType(src) .. ")", 2)
-        end
-        if src:match("^%s*$") then
-            hostError("[string \"loadstring\"]:1: syntax error: unexpected symbol near '<eof>'", 2)
+            hostError("invalid argument #1 to 'loadstring' (string expected, got " .. _sandboxType(src) .. ")", _callerErrorLevel(2))
         end
         local denseStage = _isDenseObfuscatedStage(src)
         if denseStage then
@@ -11296,6 +11974,10 @@ local function _makeSandboxEnv()
         loadstring = true, load = true, pcall = true, xpcall = true, error = true,
         getfenv = true, setfenv = true, hookfunction = true, replaceclosure = true,
         clonefunction = true, isfunctionhooked = true, restorefunction = true,
+        select = true, unpack = true, type = true, typeof = true,
+        rawget = true, rawset = true, rawequal = true, rawlen = true,
+        tonumber = true, tostring = true, next = true, pairs = true, ipairs = true,
+        assert = true, getmetatable = true, setmetatable = true,
     }
     for k, fn in hostPairs(env) do
         if hostType(fn) == "function" then
@@ -11304,7 +11986,13 @@ local function _makeSandboxEnv()
                 _cclosureNames[fn] = k
             else
                 local cell = { f = fn, orig = fn }
-                local w = function(...) return cell.f(...) end
+                local w = function(...)
+                    local res = hostPack(hostPcall(cell.f, ...))
+                    if not res[1] then
+                        _apiRegistry._throwClean(res[2], 2)
+                    end
+                    return hostUnpack(res, 2, res.n)
+                end
                 _hookCells[w] = cell
                 _cclosureSet[w] = true
                 _cclosureNames[w] = k
@@ -11346,23 +12034,89 @@ local function _makeSandboxEnv()
         end
     end
 
+    local _executorGlobals = {
+        hookfunction = true, hookmetamethod = true, replaceclosure = true,
+        setreadonly = true, make_readonly = true, make_writeable = true, isreadonly = true,
+        getreg = true, getregistry = true, getgc = true, filtergc = true,
+        getgenv = true, getrenv = true, getsenv = true, getmenv = true,
+        getrawmetatable = true, setrawmetatable = true, checkcaller = true,
+        isexecutorclosure = true, isourclosure = true, clonefunction = true,
+        restorefunction = true, newcclosure = true, iscclosure = true, islclosure = true,
+        decompile = true, disassemble = true, dumpstring = true,
+        getscripts = true, getrunningscripts = true, getloadedmodules = true,
+        getconnections = true, firesignal = true, fireclickdetector = true,
+        fireproximityprompt = true, firetouchinterest = true, identifyexecutor = true,
+        getexecutorname = true, getexecutorversion = true, getinstances = true,
+        getnilinstances = true, gethwid = true, getthreadidentity = true,
+        setthreadidentity = true, getidentity = true, setidentity = true,
+        getfpscap = true, setfpscap = true, getfflag = true, setfflag = true,
+        gethiddenproperty = true, sethiddenproperty = true, isscriptable = true,
+        setscriptable = true, getconstants = true, getconstant = true, setconstant = true,
+        getupvalues = true, getupvalue = true, setupvalue = true,
+        getprotos = true, getproto = true, getstack = true, setstack = true,
+        getcallingscript = true, getnamecallmethod = true, setnamecallmethod = true,
+        getscriptbytecode = true, getscripthash = true, getfunctionhash = true,
+        rconsolecreate = true, rconsoleprint = true, rconsoleinfo = true,
+        rconsolewarn = true, rconsoleerr = true, rconsoleclear = true,
+        rconsoleinput = true, rconsoledestroy = true, rconsoletitle = true,
+        isnetworkowner = true, setsimulationradius = true, getsimulationradius = true,
+        request = true, http_request = true, http = true, crypt = true, base64 = true,
+        Drawing = true, DrawingImmediate = true, WebSocket = true, cache = true,
+        gethui = true, gethiddenui = true, setclipboard = true, toclipboard = true,
+        getclipboard = true, queue_on_teleport = true, cloneref = true,
+        compareinstances = true, cansignalreplicate = true, getsignalargumentsinfo = true,
+        getsignalwhitelist = true, getbspval = true, replicatesignal = true,
+    }
+    local _hideFromG = {
+        getfenv = true, setfenv = true, debug = true, getmetatable = true,
+    }
     for k, v in hostPairs(env) do
-        if k ~= "_G" and k ~= "_ENV" then
+        if k ~= "_G" and k ~= "_ENV" and not _executorGlobals[k] and not _hideFromG[k] then
             hostRawset(gTable, k, v)
         end
     end
     env._instrumentHookables = _instrumentHookables
+    env._compileMainChunk = function(src, chunkName)
+        local denseStage = _isDenseObfuscatedStage(src)
+        if denseStage then
+            _apiRegistry._sawDenseStage = true
+        end
+        local prepared = _instrumentHookables(src)
+        local fn, loadErr
+        if denseStage then
+            local instSrc = _instrumentDenseVm(prepared, _apiRegistry._p2dCalibrate == true)
+            local wrappedFactorySrc = "local __d2t,__d2_sub,__d2_lt,__d2_le,__d2_gt,__d2_ge,__d2_tget=...;return function(...)\n" .. instSrc .. "\nend"
+            local factoryFn, fErr = hostLoad(wrappedFactorySrc, chunkName or "=Script", "t", env)
+            if factoryFn then
+                local okFac, builtFn = hostPcall(factoryFn, _d2LoopTick, _d2Sub, _d2Lt, _d2Le, _d2Gt, _d2Ge, _d2Tget)
+                if okFac and hostType(builtFn) == "function" then
+                    fn = builtFn
+                end
+            else
+                loadErr = fErr
+            end
+        end
+        if not fn then
+            fn, loadErr = hostLoad(prepared, chunkName or "=Script", "t", env)
+        end
+        if not fn and prepared ~= src then
+            fn, loadErr = hostLoad(src, chunkName or "=Script", "t", env)
+        end
+        return fn, loadErr
+    end
     return env
 end
 
 local function _executeMain()
+    _apiRegistry._sawDenseStage = false
     _sandboxEnv = _makeSandboxEnv()
-    local _instSrcFn = _sandboxEnv._instrumentHookables
+    local _compMainFn = _sandboxEnv._compileMainChunk
+    _sandboxEnv._compileMainChunk = nil
     _sandboxEnv._instrumentHookables = nil
-    local _preparedMain = _instSrcFn and _instSrcFn(SOURCE_CODE) or SOURCE_CODE
-
-    local mainFn, compileErr = hostLoad(_preparedMain, "=Script", "t", _sandboxEnv)
-    if not mainFn and _preparedMain ~= SOURCE_CODE then
+    local mainFn, compileErr
+    if _compMainFn then
+        mainFn, compileErr = _compMainFn(SOURCE_CODE, "=Script")
+    else
         mainFn, compileErr = hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
     end
     if not mainFn then
@@ -11536,7 +12290,6 @@ local function _executeMain()
         return false
     end
 
-    _apiRegistry._sawDenseStage = false
     _apiRegistry._usedPath2D = false
     _apiRegistry._p2dFirstClock = nil
     _apiRegistry._loopBudgetHit = false
@@ -11558,13 +12311,10 @@ local function _executeMain()
         _apiRegistry._userCreated = hostSetmetatable({}, { __mode = "k" })
         if _workspace then _apiRegistry._varNames[_workspace] = "workspace" end
         _sandboxEnv = _makeSandboxEnv()
-        local _instRetry = _sandboxEnv._instrumentHookables
+        local _compRetryFn = _sandboxEnv._compileMainChunk
+        _sandboxEnv._compileMainChunk = nil
         _sandboxEnv._instrumentHookables = nil
-        local _prepRetry = _instRetry and _instRetry(SOURCE_CODE) or SOURCE_CODE
-        local retryFn = hostLoad(_prepRetry, "=Script", "t", _sandboxEnv)
-        if not retryFn and _prepRetry ~= SOURCE_CODE then
-            retryFn = hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
-        end
+        local retryFn = _compRetryFn and _compRetryFn(SOURCE_CODE, "=Script") or hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
         if not retryFn then
             local stripped = SOURCE_CODE:gsub("[\r\n]+%s*[Ss]tatus%s*:[^\r\n]*%s*$", "")
             if stripped ~= SOURCE_CODE and stripped ~= "" then
@@ -11600,13 +12350,10 @@ local function _executeMain()
         _apiRegistry._loopCount = 0
         _apiRegistry._passStartClock = hostClock()
         _sandboxEnv = _makeSandboxEnv()
-        local _instCal = _sandboxEnv._instrumentHookables
+        local _compCalFn = _sandboxEnv._compileMainChunk
+        _sandboxEnv._compileMainChunk = nil
         _sandboxEnv._instrumentHookables = nil
-        local _prepCal = _instCal and _instCal(SOURCE_CODE) or SOURCE_CODE
-        local calFn = hostLoad(_prepCal, "=Script", "t", _sandboxEnv)
-        if not calFn and _prepCal ~= SOURCE_CODE then
-            calFn = hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
-        end
+        local calFn = _compCalFn and _compCalFn(SOURCE_CODE, "=Script") or hostLoad(SOURCE_CODE, "=Script", "t", _sandboxEnv)
         if calFn then
             _mainChunks[calFn] = true
             _retPack = nil

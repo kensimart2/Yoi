@@ -1,7 +1,7 @@
 import sys
 import os
 
-_DEPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deps")
+_DEPS_PATH = os.environ.get("KENV1_DEPS_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "deps")
 if os.path.isdir(_DEPS_PATH):
     if _DEPS_PATH not in sys.path:
         sys.path.insert(0, _DEPS_PATH)
@@ -401,7 +401,7 @@ def _find_lua_binary() -> str | None:
 LUA_BIN = _find_lua_binary()
 LUA_RUNNER_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lua_runner.py")
 LUNE_RUNNER_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lune_runner.py")
-LUNE_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tools", "lune-0.10.5", "lune")
+LUNE_BIN = os.environ.get("KENV1_LUNE_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tools", "lune-0.10.5", "lune")
 LUA_NATIVE_RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "luau_secure_runner")
 LUA_NATIVE_ACTIVE = os.environ.get("LUA_NATIVE_ACTIVE") == "1"
 LUNE_ACTIVE = os.environ.get("LUNE_ACTIVE", "1") == "1" and os.environ.get("FORCE_LUPA") != "1"
@@ -888,6 +888,7 @@ def _inject_dtc_stubs(code: str) -> str:
 
 def _apply_dtc_source_patches(code: str) -> str:
     code = re.sub(r'(?<![a-zA-Z0-9_])-1e-3[0-9]{2}\b', '-0.0', code)
+    code = re.sub(r'\blocal\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(hookfunction|replaceclosure)\s*\(', r'local \1; \1 = \2(', code)
     return code
 
 
